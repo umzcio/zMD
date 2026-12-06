@@ -333,6 +333,17 @@ nonisolated struct MIMEEntity: Sendable {
     static let maxNestingDepth = 32
     /// Total entities parsed per message; anything past it is dropped.
     static let maxPartCount = 2_000
+    /// RFC 2046 caps a boundary at 70 characters; this allows some slack for sloppy mailers.
+    static let maxBoundaryLength = 200
+
+    /// A boundary `splitMultipart` may use. One with a CR or LF could match across body lines,
+    /// so every line start compared up to the whole (unbounded) boundary: file size × boundary
+    /// length (security finding, 2026-12). Without line breaks a comparison stops at the next
+    /// line end, so splitting is linear. A rejected boundary leaves the entity an opaque leaf.
+    static func isUsableBoundary(_ boundary: String) -> Bool {
+        !boundary.isEmpty && boundary.utf8.count <= maxBoundaryLength
+            && !boundary.unicodeScalars.contains { $0 == "\r" || $0 == "\n" }
+    }
 
     static func parse(_ data: Data) -> MIMEEntity {
         var remainingParts = maxPartCount
@@ -345,7 +356,7 @@ nonisolated struct MIMEEntity: Sendable {
         let headers = parseHeaders(headerData)
         var entity = MIMEEntity(rawHeaders: headers, body: bodyData, parts: [])
         let type = entity.contentType
-        if type.type == "multipart", let boundary = type.boundary, !boundary.isEmpty, depth < maxNestingDepth {
+        if type.type == "multipart", let boundary = type.boundary, isUsableBoundary(boundary), depth < maxNestingDepth {
             var parts: [MIMEEntity] = []
             for partData in splitMultipart(bodyData, boundary: boundary) {
                 guard remainingParts > 0 else { break }
@@ -727,10 +738,26 @@ nonisolated extension EmailMessage {
         var out = String.UnicodeScalarView()
         for scalar in s.unicodeScalars {
             if scalar == "\n" || scalar == "\r" { out.append(" "); continue }
-            if "\\`*_[]<>#|~$".unicodeScalars.contains(scalar) { out.append("\\") }
+            if "\\`*_[]<>#|~$".unicodeScalars.contains(scalar) {
+                // The tokenizer honours an escape only when a whole Character is a backslash. A
+                // Prepend scalar (U+0600…) fuses with the character after it, so the inserted
+                // backslash used to vanish into its cluster and `[` stayed live (security
+                // finding, 2026-11). A word joiner is a Control for grapheme breaking: nothing
+                // fuses across it, and it is invisible.
+                if let last = out.last, !standsAlone(before: last) { out.append("\u{2060}") }
+                out.append("\\")
+            }
             out.append(scalar)
         }
         return String(out)
+    }
+
+    /// Whether a backslash written after `scalar` starts a Character of its own.
+    private static func standsAlone(before scalar: Unicode.Scalar) -> Bool {
+        var pair = String.UnicodeScalarView()
+        pair.append(scalar)
+        pair.append("\\")
+        return String(pair).count == 2
     }
 
     static func displayDate(_ date: Date) -> String {
@@ -801,6 +828,106 @@ nonisolated enum EmailHTMLSanitizer {
         "start", "summary", "title", "type", "valign", "vspace", "width",
     ]
     private static let voidElements: Set<String> = ["br", "col", "hr", "img", "wbr"]
+
+    /// Largest `rowspan` / `colspan` / `span` / `cols` kept. WebKit sizes a table's grid from
+    /// declared spans (up to 65534 rows × 1000 columns per cell), so a few kilobytes of spans
+    /// could declare 10^8 cells and freeze the import (security finding, 2026-12).
+    static let maxSpan = 50
+    /// Table cells (rows × widest row, rowspans included) one message may declare in all. Past
+    /// it a row's or cell's spans are dropped first, then the row or cell itself is unwrapped.
+    static let maxTableCells = 250_000
+    /// Attributes whose values are numbers, with the largest value kept. A value that is not a
+    /// plain number (or percentage, for width/height) within its limit is dropped.
+    private static let numericAttributeLimits: [String: Int] = [
+        "rowspan": maxSpan, "colspan": maxSpan, "span": maxSpan, "cols": maxSpan,
+        "width": 4096, "height": 4096, "cellpadding": 100, "cellspacing": 100, "border": 100,
+        "hspace": 100, "vspace": 100, "size": 100, "start": 1_000_000,
+    ]
+    private static let spanAttributes: Set<String> = ["rowspan", "colspan", "span", "cols"]
+
+    /// The value to emit for an attribute, or nil to drop it. Numeric attributes come back
+    /// normalized (`"600px"` → `"600"`, `" 50% "` → `"50%"`); others pass unchanged.
+    static func boundedAttributeValue(_ name: String, _ value: String) -> String? {
+        guard let limit = numericAttributeLimits[name] else { return value }
+        let scalars = Array(value.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars)
+        func digit(_ i: Int) -> Int? {
+            guard i < scalars.count, ("0"..."9").contains(scalars[i]) else { return nil }
+            return Int(scalars[i].value) - 0x30
+        }
+        var i = 0
+        var sign = ""
+        if name == "size" || name == "start", i < scalars.count, scalars[i] == "+" || scalars[i] == "-" {
+            sign = String(scalars[i]); i += 1
+        }
+        var number = 0
+        var digits = 0
+        while let d = digit(i) {
+            digits += 1
+            guard digits <= 9 else { return nil }
+            number = number * 10 + d
+            i += 1
+        }
+        guard digits > 0 else { return nil }
+        if i < scalars.count, scalars[i] == "." {   // a fraction is dropped, not rejected
+            i += 1
+            while digit(i) != nil { i += 1 }
+        }
+        var unit = ""
+        if name == "width" || name == "height" {
+            if i < scalars.count, scalars[i] == "%" {
+                unit = "%"; i += 1
+            } else if i + 2 == scalars.count, scalars[i] == "p" || scalars[i] == "P", scalars[i + 1] == "x" || scalars[i + 1] == "X" {
+                i += 2
+            }
+        }
+        guard i == scalars.count, number <= (unit == "%" ? 100 : limit) else { return nil }
+        if spanAttributes.contains(name), number == 0 { return nil }   // rowspan=0: "to the end"
+        return sign + String(number) + unit
+    }
+
+    /// The grid WebKit lays out for one table: rows × columns, where a row's width includes the
+    /// columns still taken by rowspans from the rows above it.
+    private struct TableShape {
+        private static let window = EmailHTMLSanitizer.maxSpan + 1
+        private(set) var rows = 0
+        private var spannedRows = 0         // last row a rowspan reaches
+        private var columns = 0             // widest row so far
+        private var declaredColumns = 0     // from <col> / <colgroup>
+        private var rowWidth = 0
+        private var carried = 0             // columns of this row taken by rowspans from above
+        private var carriedFromNextRow = 0
+        private var released = [Int](repeating: 0, count: window)   // by row index % window
+
+        var cells: Int { max(rows, spannedRows) * max(columns, 1) }
+
+        mutating func startRow() {
+            rows += 1
+            carried += carriedFromNextRow
+            carriedFromNextRow = 0
+            carried -= released[rows % Self.window]
+            released[rows % Self.window] = 0
+            rowWidth = carried
+            columns = max(columns, rowWidth)
+        }
+
+        mutating func addCell(colspan: Int, rowspan: Int) {
+            if rows == 0 { startRow() }
+            rowWidth += colspan
+            columns = max(columns, rowWidth)
+            spannedRows = max(spannedRows, rows + rowspan - 1)
+            if rowspan > 1 {
+                // Taken in rows + 1 ..< rows + rowspan. rowspan ≤ maxSpan < window, so a slot
+                // is released before it can be reused.
+                carriedFromNextRow += colspan
+                released[(rows + rowspan) % Self.window] += colspan
+            }
+        }
+
+        mutating func addColumns(_ span: Int) {
+            declaredColumns += span
+            columns = max(columns, declaredColumns)
+        }
+    }
     private static let rasterImageTypes: Set<String> = [
         "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/tiff",
     ]
@@ -868,6 +995,9 @@ nonisolated enum EmailHTMLSanitizer {
         /// Base64 bytes of `cid:` images still allowed in the output.
         private var inlineImageBudget: Int
         private var refusedInlineImages = Set<String>()
+        /// Shape of each open `<table>`, innermost last.
+        private var tables: [TableShape] = []
+        private var tableCellBudget = EmailHTMLSanitizer.maxTableCells
 
         init(inlineParts: [String: EmailMessage.Attachment], inlineImageBudget: Int) {
             self.inlineParts = inlineParts
@@ -875,10 +1005,14 @@ nonisolated enum EmailHTMLSanitizer {
         }
 
         /// Text keeps its character references (`&nbsp;`, `&amp;`) as written: in text content a
-        /// reference can only ever produce characters, never markup. Only `<` and `>` need care.
+        /// reference can only ever produce characters, never markup. `<` and `>` are escaped, and
+        /// so is `"`: later passes that scan the HTML as text must never see a quote outside an
+        /// attribute, or a quote in a text node could pair with one in a tag (security finding,
+        /// 2026-11).
         mutating func appendText(_ text: String) {
             html += text.replacingOccurrences(of: "<", with: "&lt;", options: .literal)
                 .replacingOccurrences(of: ">", with: "&gt;", options: .literal)
+                .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
         }
 
         mutating func open(_ name: String, attributes: [(name: String, value: String)]) {
@@ -890,8 +1024,16 @@ nonisolated enum EmailHTMLSanitizer {
             // Past the depth cap a start tag is unwrapped, so `close` never searches a stack
             // longer than the cap — N unclosed tags then M stray end tags used to cost N × M.
             if !isVoid, openElements.count >= EmailHTMLSanitizer.maxOpenElements { return }
+            var kept = attributes
+            if !tables.isEmpty, ["tr", "td", "th", "col", "colgroup"].contains(name) {
+                guard let admitted = admitTablePart(name, attributes) else { return }   // unwrapped
+                kept = admitted
+            }
             html += "<\(name)"
-            for (attributeName, value) in attributes {
+            // First occurrence only, as an HTML parser reads it: a dropped first value must not
+            // let a second one through that the table budget never saw.
+            var seen = Set<String>()
+            for (attributeName, value) in kept where seen.insert(attributeName).inserted {
                 if attributeName == "href" {
                     if name == "a", let safe = EmailHTMLSanitizer.safeLinkTarget(value) {
                         html += " href=\"\(EmailHTMLSanitizer.escape(safe))\""
@@ -900,15 +1042,44 @@ nonisolated enum EmailHTMLSanitizer {
                     if let css = EmailHTMLSanitizer.cleanDeclarations(value), !css.isEmpty {
                         html += " style=\"\(EmailHTMLSanitizer.escape(css))\""
                     }
-                } else if EmailHTMLSanitizer.allowedAttributes.contains(attributeName) {
-                    html += " \(attributeName)=\"\(EmailHTMLSanitizer.escape(value))\""
+                } else if EmailHTMLSanitizer.allowedAttributes.contains(attributeName),
+                          let bounded = EmailHTMLSanitizer.boundedAttributeValue(attributeName, value) {
+                    html += " \(attributeName)=\"\(EmailHTMLSanitizer.escape(bounded))\""
                 }
             }
             html += ">"
             if !isVoid {
                 openElements.append(name)
                 openCounts[name, default: 0] += 1
+                if name == "table" { tables.append(TableShape()) }
             }
+        }
+
+        /// The attributes to emit for a row, cell or column of the innermost table, or nil to
+        /// unwrap it because the message's table-cell budget is spent. Spans are given up first.
+        private mutating func admitTablePart(_ name: String, _ attributes: [(name: String, value: String)]) -> [(name: String, value: String)]? {
+            func span(_ key: String) -> Int {
+                guard let raw = attributes.first(where: { $0.name == key })?.value,
+                      let bounded = EmailHTMLSanitizer.boundedAttributeValue(key, raw) else { return 1 }
+                return Int(bounded) ?? 1
+            }
+            let withoutSpans = attributes.filter { !EmailHTMLSanitizer.spanAttributes.contains($0.name) }
+            let current = tables[tables.count - 1]
+            for (candidate, spanned) in [(attributes, true), (withoutSpans, false)] {
+                var shape = current
+                switch name {
+                case "tr": shape.startRow()
+                case "td", "th": shape.addCell(colspan: spanned ? span("colspan") : 1, rowspan: spanned ? span("rowspan") : 1)
+                default: shape.addColumns(spanned ? span("span") : 1)
+                }
+                let growth = shape.cells - current.cells
+                if growth <= tableCellBudget {
+                    tableCellBudget -= max(growth, 0)
+                    tables[tables.count - 1] = shape
+                    return candidate
+                }
+            }
+            return nil
         }
 
         /// Closes `name` and anything opened inside it; an end tag with no open element is ignored.
@@ -926,6 +1097,7 @@ nonisolated enum EmailHTMLSanitizer {
         private mutating func popElement() {
             let name = openElements.removeLast()
             openCounts[name, default: 1] -= 1
+            if name == "table" { tables.removeLast() }
             html += "</\(name)>"
         }
 
@@ -968,7 +1140,9 @@ nonisolated enum EmailHTMLSanitizer {
             }
             html += "<img src=\"\(EmailHTMLSanitizer.escape(dataURI))\""
             for key in ["alt", "width", "height", "title", "align", "border"] {
-                if let value = attribute(key) { html += " \(key)=\"\(EmailHTMLSanitizer.escape(value))\"" }
+                if let value = attribute(key).flatMap({ EmailHTMLSanitizer.boundedAttributeValue(key, $0) }) {
+                    html += " \(key)=\"\(EmailHTMLSanitizer.escape(value))\""
+                }
             }
             if let css = attribute("style").flatMap(EmailHTMLSanitizer.cleanDeclarations), !css.isEmpty {
                 html += " style=\"\(EmailHTMLSanitizer.escape(css))\""

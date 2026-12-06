@@ -455,24 +455,34 @@ nonisolated enum CompressedRTF {
         "\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
     ).utf8)
 
-    /// Returns the RTF bytes, or nil if the header is not LZFu/MELA.
-    static func decompress(_ data: Data, dictionary: [UInt8] = initialDictionary) -> Data? {
+    /// Most RTF bytes one body may decompress to. The header's `rawSize` is attacker text (a
+    /// 4 GiB reservation from a 16-byte header) and 0 meant "no limit"; back-references expand
+    /// about 8× (security finding, 2026-12). Real message bodies are far smaller.
+    static let maxDecompressedBytes = 16 * 1024 * 1024
+    /// LZFu writes at most 8 × 17 output bytes per 17 input bytes (a control byte and eight
+    /// 2-byte references of 17 bytes each), so this bounds the output by the input too.
+    private static let maxExpansion = 8
+
+    /// Returns the RTF bytes, or nil if the header is not LZFu/MELA. The output stops at
+    /// `limit`, whatever `rawSize` claims.
+    static func decompress(_ data: Data, dictionary: [UInt8] = initialDictionary, limit: Int = maxDecompressedBytes) -> Data? {
         guard data.count >= 16 else { return nil }
         let compressedSize = Int(data.le32(at: 0))
         let rawSize = Int(data.le32(at: 4))
         let magic = data.le32(at: 8)
         let payloadEnd = min(data.count, compressedSize + 4)
         if magic == 0x414C_454D {   // "MELA": stored uncompressed
-            return data.subdata(in: 16..<min(data.count, 16 + rawSize))
+            return data.subdata(in: 16..<min(data.count, 16 + min(rawSize, limit)))
         }
         guard magic == 0x7546_5A4C else { return nil }   // "LZFu"
+        let cap = min(limit, max(payloadEnd - 16, 0) * maxExpansion)
 
         var dict = [UInt8](repeating: 0, count: 4096)
         let prefix = dictionary
         for (i, b) in prefix.enumerated() where i < 4096 { dict[i] = b }
         var writePos = prefix.count
         var out: [UInt8] = []
-        out.reserveCapacity(rawSize)
+        out.reserveCapacity(min(rawSize, cap))
         let bytes = [UInt8](data)
         var i = 16
         outer: while i < payloadEnd {
@@ -480,6 +490,7 @@ nonisolated enum CompressedRTF {
             for bit in 0..<8 {
                 guard i < payloadEnd else { break outer }
                 if (control >> bit) & 1 == 0 {
+                    guard out.count < cap else { break outer }
                     let b = bytes[i]; i += 1
                     out.append(b)
                     dict[writePos % 4096] = b
@@ -491,6 +502,7 @@ nonisolated enum CompressedRTF {
                     let length = (word & 0x0F) + 2
                     if offset == writePos % 4096 { break outer }   // end marker
                     for k in 0..<length {
+                        guard out.count < cap else { break outer }
                         let b = dict[(offset + k) % 4096]
                         out.append(b)
                         dict[writePos % 4096] = b
@@ -509,9 +521,11 @@ nonisolated enum CompressedRTF {
 nonisolated struct RTFDocument {
     private let bytes: [UInt8]
     private let encoding: String.Encoding
+    private let outputLimit: Int
 
-    init(rtf: Data, defaultEncoding: String.Encoding) {
+    init(rtf: Data, defaultEncoding: String.Encoding, outputLimit: Int = RTFDocument.maxRenderedBytes) {
         bytes = [UInt8](rtf)
+        self.outputLimit = outputLimit
         var enc = defaultEncoding
         // \ansicpgN overrides the message code page.
         if let s = String(data: rtf.prefix(256), encoding: .ascii),
@@ -531,12 +545,36 @@ nonisolated struct RTFDocument {
     func decapsulatedHTML() -> String { render(html: true) }
     func plainText() -> String { render(html: false) }
 
+    /// Group nesting tracked with its own state; deeper groups share their parent's and are only
+    /// counted. Every `{` used to push state that stayed until its `}` (security finding, 2026-12).
+    static let maxGroupDepth = 256
+    /// UTF-8 bytes of text or HTML one body renders to; the rest is cut. `\fromhtml1` escaping
+    /// turns one `"` into six bytes, so the input size alone did not bound this.
+    static let maxRenderedBytes = 16 * 1024 * 1024
+
     /// Single-pass tokenizer. In HTML mode: `{\*\htmltag N …}` contents are emitted verbatim
     /// (they ARE the HTML); ordinary text is emitted escaped unless inside `\htmlrtf … \htmlrtf0`
     /// (RTF-only rendition). In text mode: skips the usual non-content destinations and turns
     /// \par / \line into newlines.
     private func render(html: Bool) -> String {
         var out = ""
+        var outBytes = 0
+        var full = false                         // outputLimit reached: stop reading
+        func append(_ s: String) {
+            guard !full else { return }
+            let size = s.utf8.count
+            if outBytes + size <= outputLimit {
+                out += s
+                outBytes += size
+                return
+            }
+            // Keep what fits, cut on a scalar boundary, then stop.
+            let utf8 = s.utf8
+            var cut = utf8.index(utf8.startIndex, offsetBy: outputLimit - outBytes)
+            while cut > utf8.startIndex, utf8[cut] & 0xC0 == 0x80 { cut = utf8.index(before: cut) }
+            out += String(utf8[..<cut]) ?? ""
+            full = true
+        }
         var pendingBytes: [UInt8] = []          // consecutive \'xx bytes, decoded together
         func flushBytes() {
             guard !pendingBytes.isEmpty else { return }
@@ -545,21 +583,22 @@ nonisolated struct RTFDocument {
             emitText(s)
         }
         var groupStack: [(skip: Bool, htmlTag: Bool, ucSkip: Int)] = [(false, false, 1)]
+        var untrackedGroups = 0                  // open groups past maxGroupDepth
         var htmlRtf = false                      // \htmlrtf toggles (HTML mode)
         var skipNextUnicodeFallback = 0
 
         func emitText(_ s: String) {
             guard let top = groupStack.last, !top.skip else { return }
             if html {
-                if top.htmlTag { out += s }            // raw HTML
-                else if !htmlRtf { out += EmailHTMLSanitizer.escape(s) }
+                if top.htmlTag { append(s) }            // raw HTML
+                else if !htmlRtf { append(EmailHTMLSanitizer.escape(s)) }
             } else {
-                out += s
+                append(s)
             }
         }
         func emitRaw(_ s: String) {                 // control-word output (newline/tab)
             guard let top = groupStack.last, !top.skip else { return }
-            if html { if top.htmlTag || !htmlRtf { out += s } } else { out += s }
+            if html { if top.htmlTag || !htmlRtf { append(s) } } else { append(s) }
         }
 
         let skippedDestinations: Set<String> = ["fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
@@ -570,18 +609,23 @@ nonisolated struct RTFDocument {
         var i = 0
         var pendingIgnorable = false
         let n = bytes.count
-        while i < n {
+        while i < n, !full {
             let c = bytes[i]
             switch c {
             case 0x7B: // {
                 flushBytes()
-                let parent = groupStack.last ?? (false, false, 1)
-                groupStack.append((parent.skip, false, parent.ucSkip))
+                if groupStack.count < Self.maxGroupDepth {
+                    let parent = groupStack.last ?? (false, false, 1)
+                    groupStack.append((parent.skip, false, parent.ucSkip))
+                } else {
+                    untrackedGroups += 1
+                }
                 pendingIgnorable = false
                 i += 1
             case 0x7D: // }
                 flushBytes()
-                if groupStack.count > 1 { groupStack.removeLast() }
+                if untrackedGroups > 0 { untrackedGroups -= 1 }
+                else if groupStack.count > 1 { groupStack.removeLast() }
                 pendingIgnorable = false
                 i += 1
             case 0x5C: // backslash

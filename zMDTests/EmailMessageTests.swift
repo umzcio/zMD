@@ -1005,3 +1005,232 @@ nonisolated final class EmailSecurityRescanTests: XCTestCase {
         XCTAssertEqual(file.bytesWalked, 0, "a size-0 stream must not walk its chain")
     }
 }
+
+// MARK: - Security findings, third scan (Claude Security, zApps-v3 project, 2026-12-05)
+
+nonisolated final class EmailSecurityRound3Tests: XCTestCase {
+    private func eml(_ s: String) -> Data { Data(s.replacingOccurrences(of: "\n", with: "\r\n", options: .literal).utf8) }
+    private func sanitize(_ html: String) -> String { EmailHTMLSanitizer.sanitize(html, inlineParts: [:]).html }
+    private func count(_ needle: String, in haystack: String) -> Int { haystack.components(separatedBy: needle).count - 1 }
+
+    /// Integer values of `name="…"` attributes in sanitizer output (which always quotes).
+    private func values(of name: String, in html: String) -> [Int] {
+        html.components(separatedBy: " \(name)=\"").dropFirst().compactMap { Int($0.prefix { $0 != "\"" }) }
+    }
+
+    // MARK: Table geometry (find_01VpmYHdEpgsscFtgxqXYvyK)
+
+    func testTableSpanAndSizeAttributesAreBoundedNumbers() {
+        let out = sanitize(#"<table cellpadding="99999" cellspacing="4" width="100000" border="1"><tr>"# +
+            #"<td rowspan="65534" colspan="1000">a</td><td colspan="3" width=" 50% " height="20px">b</td>"# +
+            #"<td rowspan="0" colspan="x" height="1e9">c</td><td colspan="abc" colspan="50">d</td>"# +
+            #"</tr></table><img src="data:image/png;base64,AA" width="99999" height="12"><font size="+1">e</font>"#)
+        for gone in ["65534", "1000", "99999", "100000", "rowspan=\"0\"", "colspan=\"x\"", "1e9", "abc", "colspan=\"50\""] {
+            XCTAssertNil(out.range(of: gone, options: .literal), "\(gone) in \(out)")
+        }
+        for kept in [#"cellspacing="4""#, #"border="1""#, #"colspan="3""#, #"width="50%""#, #"height="20""#, #"height="12""#, #"size="+1""#] {
+            XCTAssertNotNil(out.range(of: kept, options: .literal), "\(kept) missing from \(out)")
+        }
+        XCTAssertEqual(EmailHTMLSanitizer.boundedAttributeValue("width", "101%"), nil)
+        XCTAssertEqual(EmailHTMLSanitizer.boundedAttributeValue("width", "600.5px"), "600")
+        XCTAssertEqual(EmailHTMLSanitizer.boundedAttributeValue("start", "-3"), "-3")
+        XCTAssertEqual(EmailHTMLSanitizer.boundedAttributeValue("colspan", "+3"), nil)
+        XCTAssertEqual(EmailHTMLSanitizer.boundedAttributeValue("title", "anything"), "anything")
+    }
+
+    func testDeclaredTableGridIsBoundedWhateverTheSpans() {
+        // One row of 2,000 cells × colspan 50 is 100,000 columns; 20,000 rows below it make
+        // the grid 2 × 10^9 cells from ~150 KB of HTML.
+        let html = "<table><tr>" + String(repeating: "<td colspan=50>x</td>", count: 2_000) + "</tr>"
+            + String(repeating: "<tr><td>y</td></tr>", count: 20_000) + "</table>"
+        let start = Date()
+        let out = sanitize(html)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+        let rows = count("<tr>", in: out)
+        let firstRow = out.components(separatedBy: "</tr>")[0]
+        let columns = count("<td", in: firstRow) + values(of: "colspan", in: firstRow).reduce(0) { $0 + $1 - 1 }
+        XCTAssertLessThanOrEqual(rows * columns, EmailHTMLSanitizer.maxTableCells)
+        XCTAssertEqual(out.filter { $0 == "x" }.count, 2_000, "cells over the budget are unwrapped, their text kept")
+        XCTAssertEqual(out.filter { $0 == "y" }.count, 20_000)
+        XCTAssertGreaterThan(rows, 1)
+    }
+
+    func testStackedRowspansCountTowardTheBudget() {
+        let html = "<table>" + String(repeating: "<tr><td rowspan=50 colspan=50>x</td></tr>", count: 20_000) + "</table>"
+        let start = Date()
+        let out = sanitize(html)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+        let spanned = count("rowspan=\"50\"", in: out)
+        XCTAssertGreaterThan(spanned, 0)
+        XCTAssertLessThan(spanned, 20_000, "spans dropped once the budget is spent")
+        XCTAssertEqual(out.filter { $0 == "x" }.count, 20_000, "no text lost")
+    }
+
+    func testOrdinaryTablesKeepTheirSpans() {
+        let row = "<tr><td colspan=2 width=120>a</td><td rowspan=3>b</td></tr>"
+        let out = sanitize("<table width=\"100%\" cellpadding=4>" + String(repeating: row, count: 500) + "</table>")
+        XCTAssertEqual(count("colspan=\"2\"", in: out), 500)
+        XCTAssertEqual(count("rowspan=\"3\"", in: out), 500)
+        XCTAssertEqual(count("<tr>", in: out), 500)
+    }
+
+    // MARK: Multipart boundary (find_011pyLWMFB5NAg2KwADfYaQv)
+
+    func testLineBreakingBoundaryIsNotUsedToSplit() {
+        // Decoded boundary: ("x\n--" × K) + "y". Every body line "--x" matched almost all of it,
+        // so each line start compared ~4K bytes.
+        let boundary = String(repeating: "x%0A--", count: 5_000) + "y"
+        let message = "Subject: s\nContent-Type: multipart/mixed; boundary*=utf-8''\(boundary)\n\n"
+            + String(repeating: "--x\n", count: 100_000)
+        let start = Date()
+        let entity = MIMEEntity.parse(Data(message.utf8))   // LF line ends, as the boundary has
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertEqual(entity.contentType.boundary?.contains("\n"), true, "the hostile boundary was decoded")
+        XCTAssertTrue(entity.parts.isEmpty, "treated as an opaque leaf")
+        XCTAssertFalse(MIMEEntity.isUsableBoundary("a\rb"))
+        XCTAssertFalse(MIMEEntity.isUsableBoundary(String(repeating: "b", count: MIMEEntity.maxBoundaryLength + 1)))
+        XCTAssertFalse(MIMEEntity.isUsableBoundary(""))
+    }
+
+    func testOrdinaryBoundariesStillSplit() {
+        let boundary = String(repeating: "=_Part_", count: 10)   // 70 characters
+        let entity = MIMEEntity.parse(eml("""
+        Content-Type: multipart/mixed; boundary="\(boundary)"
+
+        --\(boundary)
+        Content-Type: text/plain
+
+        one
+        --\(boundary)
+        Content-Type: text/plain
+
+        two
+        --\(boundary)--
+        """))
+        XCTAssertEqual(entity.parts.count, 2)
+    }
+
+    // MARK: Compressed RTF limits (find_015oxXX8DPH6yeMkNojaojj9)
+
+    /// LZFu stream of `groups` control bytes, each followed by eight 17-byte back-references.
+    private func expandingStream(groups: Int, rawSize: UInt32) -> Data {
+        var payload: [UInt8] = []
+        payload.reserveCapacity(groups * 17)
+        var writePos = CompressedRTF.initialDictionary.count
+        for _ in 0..<groups {
+            payload.append(0xFF)
+            for _ in 0..<8 {
+                let offset = (writePos + 1) % 4096          // never the end marker
+                let word = offset << 4 | 0x0F                // length 17
+                payload += [UInt8(word >> 8), UInt8(word & 0xFF)]
+                writePos += 17
+            }
+        }
+        var data = Data()
+        data.append(TestCompoundFileBuilder.le32(UInt32(payload.count + 12)))
+        data.append(TestCompoundFileBuilder.le32(rawSize))
+        data.append(Data("LZFu".utf8))
+        data.append(TestCompoundFileBuilder.le32(0))
+        data.append(Data(payload))
+        return data
+    }
+
+    func testDecompressionIsCappedWhateverRawSizeClaims() throws {
+        for rawSize: UInt32 in [0, 0xFFFF_FFFF] {
+            let stream = expandingStream(groups: 2_000, rawSize: rawSize)   // 34 KB → 272 KB
+            let capped = try XCTUnwrap(CompressedRTF.decompress(stream, limit: 100_000))
+            XCTAssertEqual(capped.count, 100_000)
+            let full = try XCTUnwrap(CompressedRTF.decompress(stream))
+            XCTAssertEqual(full.count, 2_000 * 8 * 17, "a real stream is never cut")
+            XCTAssertLessThanOrEqual(full.count, (stream.count - 16) * 8)
+        }
+        XCTAssertLessThanOrEqual(CompressedRTF.maxDecompressedBytes, 16 * 1024 * 1024)
+    }
+
+    func testDeepGroupNestingAndEscapeBlowupAreBounded() {
+        let depth = 300_000
+        let nested = "{\\rtf1 " + String(repeating: "{", count: depth) + "deep" + String(repeating: "}", count: depth) + " after}"
+        let start = Date()
+        XCTAssertEqual(RTFDocument(rtf: Data(nested.utf8), defaultEncoding: .windowsCP1252).plainText(), "deep after")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+
+        let quotes = "{\\rtf1\\fromhtml1 " + String(repeating: "\"", count: 50_000) + "}"
+        let doc = RTFDocument(rtf: Data(quotes.utf8), defaultEncoding: .windowsCP1252, outputLimit: 100_000)
+        let html = doc.decapsulatedHTML()
+        XCTAssertLessThanOrEqual(html.utf8.count, 100_000)
+        XCTAssertGreaterThan(html.utf8.count, 99_000, "what fits is kept")
+        let text = RTFDocument(rtf: Data(("{\\rtf1 " + String(repeating: "é", count: 60_000) + "}").utf8),
+                               defaultEncoding: .utf8, outputLimit: 100_001).plainText()
+        XCTAssertLessThanOrEqual(text.utf8.count, 100_001)
+        XCTAssertTrue(text.unicodeScalars.allSatisfy { $0 == "é" }, "cut on a scalar boundary")
+    }
+
+    // MARK: Header escapes vs grapheme clusters (find_01CtJe2iY2LtR8KjBTnughPp)
+
+    private static let metacharacters = "\\`*_[]<>#|~$"
+
+    /// Reads `s` the way the inline tokenizer does, per Character: a Character that is exactly a
+    /// backslash escapes the next one. Fails on any metacharacter left live.
+    private func assertNoLiveMetacharacters(_ s: String, file: StaticString = #filePath, line: UInt = #line) {
+        let characters = Array(s)
+        var i = 0
+        while i < characters.count {
+            if characters[i] == "\\" { i += 2; continue }
+            let live = characters[i].unicodeScalars.contains { Self.metacharacters.unicodeScalars.contains($0) }
+            XCTAssertFalse(live, "live \(characters[i].unicodeScalars.map { String($0.value, radix: 16) }) in \(s.debugDescription)", file: file, line: line)
+            i += 1
+        }
+    }
+
+    func testEscapesStayWholeCharactersBesideFusingScalars() {
+        let neighbours = ["\u{0600}", "\u{110BD}", "\u{0D4E}", "\u{0301}", "\u{200D}", "\u{1F469}\u{200D}", "\u{1F1FA}"]
+        for neighbour in neighbours {
+            for meta in Self.metacharacters.unicodeScalars {
+                let input = "a\(neighbour)\(meta)x\(neighbour)\(meta)\(meta)](http://evil.example)"
+                assertNoLiveMetacharacters(EmailMessage.escapeMarkdownInline(input))
+            }
+        }
+        XCTAssertEqual(EmailMessage.escapeMarkdownInline("[x]"), "\\[x\\]", "no joiner when none is needed")
+    }
+
+    func testSubjectAndAttachmentNamesCannotFormLinks() {
+        let lure = "\u{0600}[click](http://evil.example)"
+        let message = EmailMessage.parse(eml("""
+        Subject: \(lure)
+        Content-Type: multipart/mixed; boundary=b
+
+        --b
+        Content-Type: text/plain
+
+        body
+        --b
+        Content-Type: application/octet-stream
+        Content-Disposition: attachment; filename="\(lure).txt"
+
+        AAAA
+        --b--
+        """))
+        XCTAssertEqual(message.subject, lure)
+        let lines = message.markdownRepresentation().components(separatedBy: "\n")
+        let heading = lines.first { $0.hasPrefix("# ") }
+        let attachment = lines.first { $0.hasPrefix("- ") && $0.contains("click") }
+        XCTAssertNotNil(heading)
+        XCTAssertNotNil(attachment)
+        assertNoLiveMetacharacters(String(heading?.dropFirst(2) ?? ""))
+        assertNoLiveMetacharacters(String(attachment?.dropFirst(2) ?? ""))
+    }
+
+    // MARK: Quotes in text nodes (find_01DsgdTZvxEQD9NT8bGo5MBc, part 2)
+
+    func testTextNodesCarryNoLiteralQuotes() {
+        let out = sanitize(#"<p><img src="data:image/png;base64,AA" alt="x src=">" srcset=http://evil.example/a style=x "q"</p>"#)
+        XCTAssertNil(out.range(of: "evil.example\"", options: .literal))
+        // Every quote in the output is an attribute delimiter: outside tags there are none.
+        var inTag = false
+        for scalar in out.unicodeScalars {
+            if scalar == "<" { inTag = true } else if scalar == ">" { inTag = false }
+            else if scalar == "\"" { XCTAssertTrue(inTag, out) }
+        }
+        XCTAssertTrue(out.contains("&quot;q&quot;"), out)
+    }
+}
