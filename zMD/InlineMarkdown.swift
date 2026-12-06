@@ -84,6 +84,13 @@ nonisolated enum InlineMarkdown {
                 continue
             }
 
+            if let token = delimitedToken(in: text, at: index, delimiter: "__", memo: &delimiters, wordBoundaries: true) {
+                flushText()
+                tokens.append(.strong(token.content))
+                index = token.end
+                continue
+            }
+
             if let token = delimitedToken(in: text, at: index, delimiter: "~~", memo: &delimiters) {
                 flushText()
                 tokens.append(.strikethrough(token.content))
@@ -92,6 +99,13 @@ nonisolated enum InlineMarkdown {
             }
 
             if let token = delimitedToken(in: text, at: index, delimiter: "*", memo: &delimiters) {
+                flushText()
+                tokens.append(.emphasis(token.content))
+                index = token.end
+                continue
+            }
+
+            if let token = delimitedToken(in: text, at: index, delimiter: "_", memo: &delimiters, wordBoundaries: true) {
                 flushText()
                 tokens.append(.emphasis(token.content))
                 index = token.end
@@ -209,14 +223,29 @@ nonisolated enum InlineMarkdown {
         return nil
     }
 
+    /// `wordBoundaries` applies CommonMark's underscore rule: the delimiter opens only where it
+    /// is not preceded by a letter or digit and is followed by text, and closes only after text
+    /// and where it is not followed by a letter or digit. So `_Title_` is emphasis while
+    /// `snake_case_name` and `file_v2_final.md` stay as written. Whether a closer qualifies
+    /// depends only on its own position, so `DelimiterMemo` still holds.
     private static func delimitedToken(in text: String, at index: String.Index, delimiter: String,
-                                       memo: inout DelimiterMemo) -> (content: String, end: String.Index)? {
+                                       memo: inout DelimiterMemo,
+                                       wordBoundaries: Bool = false) -> (content: String, end: String.Index)? {
         guard text[index...].hasPrefix(delimiter),
               let contentStart = text.index(index, offsetBy: delimiter.count, limitedBy: text.endIndex),
-              contentStart < text.endIndex,
-              !memo.knownToFail(delimiter, from: contentStart) else {
+              contentStart < text.endIndex else {
             return nil
         }
+        if wordBoundaries {
+            let marker = delimiter.first ?? "_"
+            if index > text.startIndex {
+                let before = text[text.index(before: index)]
+                if isWordCharacter(before) || before == marker { return nil }
+            }
+            let first = text[contentStart]
+            if first.isWhitespace || first == marker { return nil }
+        }
+        guard !memo.knownToFail(delimiter, from: contentStart) else { return nil }
 
         var searchStart = contentStart
         while searchStart < text.endIndex,
@@ -234,12 +263,33 @@ nonisolated enum InlineMarkdown {
                 continue
             }
 
+            if wordBoundaries, !closesAtWordBoundary(text, closeRange, marker: delimiter.first ?? "_") {
+                searchStart = text.index(after: closeRange.lowerBound)
+                continue
+            }
+
             let content = String(text[contentStart..<closeRange.lowerBound])
             return (content, closeRange.upperBound)
         }
 
         memo.recordFailure(delimiter, from: contentStart)
         return nil
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber
+    }
+
+    /// A closer follows text (not whitespace, not another marker) and is not followed by a
+    /// letter, digit or another marker.
+    private static func closesAtWordBoundary(_ text: String, _ range: Range<String.Index>, marker: Character) -> Bool {
+        let before = text[text.index(before: range.lowerBound)]
+        if before.isWhitespace || before == marker { return false }
+        if range.upperBound < text.endIndex {
+            let after = text[range.upperBound]
+            if isWordCharacter(after) || after == marker { return false }
+        }
+        return true
     }
 
     private static func imageToken(in text: String, at index: String.Index, closeBracket: inout ForwardFinder, closeParen: inout ForwardFinder) -> (alt: String, source: String, end: String.Index)? {

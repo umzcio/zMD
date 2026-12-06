@@ -130,6 +130,31 @@ nonisolated final class InlineMarkdownTests: XCTestCase {
         )
     }
 
+    func testUnderscoreEmphasisFollowsWordBoundaries() {
+        XCTAssertEqual(InlineMarkdown.tokenize("Creswell & Poth — _Qualitative Inquiry and Research Design_"),
+                       [.text("Creswell & Poth — "), .emphasis("Qualitative Inquiry and Research Design")])
+        XCTAssertEqual(InlineMarkdown.tokenize("__bold__ and _it_."), [.strong("bold"), .text(" and "), .emphasis("it"), .text(".")])
+        XCTAssertEqual(InlineMarkdown.tokenize("(_aside_)"), [.text("("), .emphasis("aside"), .text(")")])
+        // Inside words an underscore is just a character.
+        for literal in ["snake_case_name", "file_v2_final.md", "a _ b _ c", "_open but never closed", "x__y__z", "\\_not_"] {
+            XCTAssertEqual(InlineMarkdown.tokenize(literal).filter { if case .text = $0 { return false } else { return true } }, [],
+                           literal)
+        }
+        XCTAssertEqual(InlineMarkdown.tokenize("\\_a_"), [.text("_a_")])
+        XCTAssertEqual(InlineMarkdown.tokenize("_a_b c_"), [.emphasis("a_b c")])
+        let html = MarkdownParser.shared.toHTMLBody("| Item |\n|---|\n| Maxwell — _Qualitative Research Design_ |")
+        XCTAssertTrue(html.contains("<em>Qualitative Research Design</em>"), html)
+    }
+
+    func testUnderscoreDelimitersStayLinear() {
+        for unit in ["a_b", "_ ", "\\_", "__a"] {
+            let text = "_x" + String(repeating: unit, count: 100_000)
+            let start = Date()
+            _ = InlineMarkdown.tokenize(text)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5, unit)
+        }
+    }
+
     @MainActor
     func testExportFindsMathWithTheParsersRule() {
         let math = ExportManager.shared.collectMath("literal ZMDMATHPH0ZMDEND and $x + y$\n\n$$\na^2\n$$\n\n`$not math$`")
