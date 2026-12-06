@@ -278,6 +278,13 @@ class DocumentManager: ObservableObject {
             return
         }
 
+        // Only regular files: reading a FIFO or device named *.md blocks forever on open(2), on
+        // the main thread (security finding, 2026-12). The folder tree already lists none.
+        guard FolderSearch.isRegularFile(url) else {
+            alertManager.showFileLoadError(url: url, error: POSIXError(.EFTYPE))
+            return
+        }
+
         do {
             let data = try Data(contentsOf: url)
             let (fileContent, encoding, kind) = decodeDocumentData(data, url: url)
@@ -315,7 +322,7 @@ class DocumentManager: ObservableObject {
     }
 
     func reloadDocument(_ document: MarkdownDocument) {
-        guard let data = try? Data(contentsOf: document.url) else {
+        guard FolderSearch.isRegularFile(document.url), let data = try? Data(contentsOf: document.url) else {
             alertManager.showFileLoadError(url: document.url, error: NSError(domain: "DocumentManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to read file"]))
             return
         }

@@ -1456,7 +1456,7 @@ struct MarkdownTextView: NSViewRepresentable {
                     }
 
                     Coordinator.remoteImageFailures.remove(cacheKey)
-                    Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
+                    Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1484,7 +1484,7 @@ struct MarkdownTextView: NSViewRepresentable {
         let resolvedURL = MarkdownParser.resolveLocalImage(path, documentURL: baseURL)
 
         if let url = resolvedURL, let image = NSImage(contentsOf: url) {
-            Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
+            Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
             return image
         }
 
@@ -1532,7 +1532,7 @@ struct MarkdownTextView: NSViewRepresentable {
             Task { @MainActor in
                 WebRenderer.shared.renderMermaid(code) { image in
                     guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
+                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1564,7 +1564,7 @@ struct MarkdownTextView: NSViewRepresentable {
             Task { @MainActor in
                 WebRenderer.shared.renderMath(latex, displayMode: true) { image in
                     guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
+                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1775,7 +1775,7 @@ struct MarkdownTextView: NSViewRepresentable {
                 Task { @MainActor in
                     WebRenderer.shared.renderMath(latex, displayMode: false) { image in
                         guard let image = image else { return }
-                        Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
+                        Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
                         NotificationCenter.default.post(name: .diagramRendered, object: docId)
                     }
                 }
@@ -2373,20 +2373,5 @@ nonisolated enum PreviewTableLimits {
     static func fitsGrid(_ rows: [[String]]) -> Bool {
         let columns = rows.map(\.count).max() ?? 0
         return columns <= maxColumns && rows.count * columns <= maxCells
-    }
-}
-
-// MARK: - Image cache cost
-
-/// The cost an image is stored with in the preview's caches: its decoded bitmap size. Stored
-/// without a cost, `totalCostLimit` never evicted anything, so a document could pin up to
-/// `diagramCountLimit` images of any size (security finding, 2026-12).
-nonisolated enum PreviewImageCost {
-    static func bytes(_ image: NSImage) -> Int {
-        let pixels = image.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
-        if pixels > 0 { return pixels * 4 }
-        // No bitmap yet (vector or lazily decoded): assume a 2x backing store.
-        let points = Double(image.size.width) * Double(image.size.height)
-        return Int(min(points * 16, Double(Int.max / 2)))
     }
 }

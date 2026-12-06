@@ -1693,8 +1693,8 @@ nonisolated final class SecurityFindingRound3Tests: XCTestCase {
                                                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         let image = NSImage(size: NSSize(width: 200, height: 150))
         image.addRepresentation(rep)
-        XCTAssertEqual(PreviewImageCost.bytes(image), 400 * 300 * 4)
-        XCTAssertEqual(PreviewImageCost.bytes(NSImage(size: NSSize(width: 100, height: 10))), 100 * 10 * 16)
+        XCTAssertEqual(RenderBounds.byteCost(of: image), 400 * 300 * 4)
+        XCTAssertEqual(RenderBounds.byteCost(of: NSImage(size: NSSize(width: 100, height: 10))), 100 * 10 * 16)
     }
 
     // find_0152FvkM8ddhwE21b3V6rPva: one failed closer search per delimiter, not one per opener.
