@@ -19,6 +19,17 @@ nonisolated enum QuickLookHTML {
     /// Inline (`cid:`) image data an email may render in a preview, enforced while the HTML is
     /// built — capping the finished markdown came after the expansion had already happened.
     static let maxInlineImageBytes = 3 * 1024 * 1024
+    /// Rendered HTML larger than this is not post-processed: the preview falls back to the
+    /// markdown source as plain text. 2 MB of one-line `$$…$$` blocks renders to ~28 MB of
+    /// HTML; ordinary documents come out at two or three times their size.
+    static let maxPostProcessedHTMLBytes = 16 * 1024 * 1024
+
+    /// The plain-text fallback page for a document whose HTML is over
+    /// `maxPostProcessedHTMLBytes`: the source, escaped, in one `<pre>`. Still goes through
+    /// `makeOfflineSafe` for the CSP and styles, which is cheap on a page with no carriers.
+    static func plainSourceHTML(_ markdown: String) -> String {
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n<pre>" + escapeHTML(markdown) + "</pre>\n</body></html>"
+    }
 
     /// `markdown` cut to `maxRenderedMarkdownBytes`, and whether it was cut.
     static func cappedMarkdown(_ markdown: String) -> (markdown: String, truncated: Bool) {
@@ -138,19 +149,29 @@ nonisolated enum QuickLookHTML {
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
     }
 
-    private static func replaceDisplayMathScripts(in text: String) -> String {
+    /// One forward pass: the text between carriers is copied once and each carrier is replaced
+    /// as it is reached. The old version edited the whole document in place once per carrier,
+    /// moving the tail every time, so a file of many short `$$…$$` lines cost carriers × size
+    /// and kept Quick Look busy for minutes (security finding, 2026-12).
+    static func replaceDisplayMathScripts(in text: String) -> String {
         let pattern = #"<script\s+type="math/tex[^"]*"\s*>(.*?)</script\s*>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: regexOptions) else { return text }
-        var result = text
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        // Back to front so earlier match ranges stay valid while the string is edited.
-        for match in matches.reversed() {
-            guard let whole = Range(match.range, in: result),
-                  let body = Range(match.range(at: 1), in: result) else { continue }
+        let source = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: source.length))
+        guard !matches.isEmpty else { return text }
+        var result = ""
+        result.reserveCapacity(text.utf8.count)
+        var cursor = 0
+        for match in matches {
+            let whole = match.range
+            result += source.substring(with: NSRange(location: cursor, length: whole.location - cursor))
             // Undo the parser's `</` → `<\/` script-breakout guard, then escape for element context.
-            let latex = result[body].replacingOccurrences(of: "<\\/", with: "</", options: .literal)
-            result.replaceSubrange(whole, with: "<pre class=\"math-source\"><code>\(escapeHTML(latex))</code></pre>")
+            let latex = source.substring(with: match.range(at: 1))
+                .replacingOccurrences(of: "<\\/", with: "</", options: .literal)
+            result += "<pre class=\"math-source\"><code>\(escapeHTML(latex))</code></pre>"
+            cursor = whole.location + whole.length
         }
+        result += source.substring(from: cursor)
         return result
     }
 

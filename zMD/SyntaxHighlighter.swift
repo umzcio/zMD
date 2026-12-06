@@ -96,12 +96,19 @@ class SyntaxHighlighter {
 
     // MARK: - Public API
 
+    /// Lines longer than this (UTF-16 units) render unhighlighted. The preview highlights one
+    /// line at a time on the main thread, and several patterns rescan from many start
+    /// positions, so an unbounded line cost time quadratic in its length: a single 100 KB
+    /// line froze the app (security finding, 2026-12). Real code lines are far shorter.
+    static let maxHighlightedLineLength = 2_000
+
     func highlight(code: String, language: String?, fontSize: CGFloat = 13) -> NSAttributedString {
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let result = NSMutableAttributedString(string: code, attributes: [
             .font: font,
             .foregroundColor: NSColor.textColor
         ])
+        guard (code as NSString).length <= Self.maxHighlightedLineLength else { return result }
 
         // Handle nil/empty language - check for tree structure
         let lang = language?.lowercased() ?? ""
@@ -164,7 +171,7 @@ class SyntaxHighlighter {
         highlightPattern(#"/\*[\s\S]*?\*/"#, in: result, color: commentColor)
 
         // Highlight numbers
-        highlightPattern(#"\b\d+\.?\d*\b"#, in: result, color: numberColor)
+        highlightPattern(Self.numberPattern, in: result, color: numberColor)
 
         // Highlight keywords
         for keyword in keywords {
@@ -183,7 +190,7 @@ class SyntaxHighlighter {
         highlightPattern(#"#[^\n]*"#, in: result, color: commentColor)
 
         // Numbers
-        highlightPattern(#"\b\d+\.?\d*\b"#, in: result, color: numberColor)
+        highlightPattern(Self.numberPattern, in: result, color: numberColor)
 
         // Keywords
         for keyword in pythonKeywords {
@@ -201,7 +208,9 @@ class SyntaxHighlighter {
 
         // Variables
         highlightPattern(#"\$\w+"#, in: result, color: typeColor)
-        highlightPattern(#"\$\{[^}]+\}"#, in: result, color: typeColor)
+        // The body cannot run past another `$` or a newline and is bounded, so a line of
+        // `${` openers with no `}` costs linear time instead of a rescan from each opener.
+        highlightPattern(#"\$\{[^}$\n]{1,256}\}"#, in: result, color: typeColor)
 
         // Keywords
         for keyword in bashKeywords {
@@ -218,7 +227,7 @@ class SyntaxHighlighter {
         highlightPattern(#"/\*[\s\S]*?\*/"#, in: result, color: commentColor)
 
         // Numbers
-        highlightPattern(#"\b\d+\.?\d*\b"#, in: result, color: numberColor)
+        highlightPattern(Self.numberPattern, in: result, color: numberColor)
 
         // Keywords (case-insensitive for SQL). One cached alternation regex — the old
         // per-keyword loop bypassed regexCache and compiled ~60 fresh NSRegularExpressions on
@@ -247,7 +256,7 @@ class SyntaxHighlighter {
         highlightPattern(#":\s*"[^"]*""#, in: result, color: stringColor)
 
         // Numbers
-        highlightPattern(#":\s*-?\d+\.?\d*"#, in: result, color: numberColor)
+        highlightPattern(#":\s*-?\d+(?:\.\d+)?"#, in: result, color: numberColor)
 
         // Booleans and null
         highlightPattern(#"\b(true|false|null)\b"#, in: result, color: keywordColor)
@@ -316,7 +325,7 @@ class SyntaxHighlighter {
         highlightPattern(filePattern, in: result, color: fileColor)
 
         // 3. Highlight labels ending with colon (like "pom.xml:" or "Source files:")
-        highlightPattern(#"\b[\w\s]+:"#, in: result, color: labelColor)
+        highlightPattern(#"\b[\w\s]{1,120}:"#, in: result, color: labelColor)
 
         // 5. Highlight numbers
         highlightPattern(#"\b\d+\b"#, in: result, color: numberColor)
@@ -330,7 +339,7 @@ class SyntaxHighlighter {
         highlightPattern("→|->|=>|←|<-", in: result, color: arrowColor)
 
         // 8. Highlight version numbers (like 1.0.6, 2.3.x, 5.x)
-        highlightPattern(#"\d+\.\d+[\.\dx]*"#, in: result, color: stringColor)
+        highlightPattern(#"(?<![\d.])\d+\.\d+(?:\.(?:\d+|x))*"#, in: result, color: stringColor)
 
         // 9. Highlight Java/code keywords that appear in tree
         let codeKeywords = ["API", "SDK", "LDAP", "HTTP", "SSL", "JWT", "OIDC", "Java", "Spring"]
@@ -340,6 +349,10 @@ class SyntaxHighlighter {
     }
 
     // MARK: - Helpers
+
+    /// `1`, `42`, `3.14`. The old `\b\d+\.?\d*\b` let `\d+` and `\d*` split a digit run
+    /// every possible way before failing, which is quadratic on a long run ending in a letter.
+    static let numberPattern = #"\b\d+(?:\.\d+)?\b"#
 
     private static var regexCache: [String: NSRegularExpression] = [:]
 

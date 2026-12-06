@@ -58,6 +58,7 @@
 		8B2C3D4E5F6A71B2C3D4E5F6 /* AutocompleteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1B2C3D4E5F60A1B2C3D4E5 /* AutocompleteView.swift */; };
 		E77A00000000000000000202 /* InlineMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E77A00000000000000000201 /* InlineMarkdownTests.swift */; };
 		84B9A8D6DB385775F9778A9E /* MarkdownParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6242B8DCAEB7EAC8A2896FC8 /* MarkdownParserTests.swift */; };
+		C0A11E5E7E5A3C0000000001 /* ComponentSecurityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A11E5E7E5A3C0000000002 /* ComponentSecurityTests.swift */; };
 		51AA00000000000000000011 /* SharedConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000001 /* SharedConstants.swift */; };
 		51AA00000000000000000012 /* SharedConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000001 /* SharedConstants.swift */; };
 		51AA00000000000000000013 /* MarkdownParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C4D5E6F7084 /* MarkdownParser.swift */; };
@@ -160,6 +161,7 @@
 		7A1B2C3D4E5F60A1B2C3D4E5 /* AutocompleteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutocompleteView.swift; sourceTree = "<group>"; };
 		E77A00000000000000000201 /* InlineMarkdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineMarkdownTests.swift; sourceTree = "<group>"; };
 		6242B8DCAEB7EAC8A2896FC8 /* MarkdownParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownParserTests.swift; sourceTree = "<group>"; };
+		C0A11E5E7E5A3C0000000002 /* ComponentSecurityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentSecurityTests.swift; sourceTree = "<group>"; };
 		E77A00000000000000000203 /* zMDTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = zMDTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		51AA00000000000000000001 /* SharedConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedConstants.swift; sourceTree = "<group>"; };
 		51AA00000000000000000002 /* PreviewProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
@@ -283,6 +285,7 @@ A1111111 /* zMD.app */,
 			children = (
 				E77A00000000000000000201 /* InlineMarkdownTests.swift */,
 				6242B8DCAEB7EAC8A2896FC8 /* MarkdownParserTests.swift */,
+				C0A11E5E7E5A3C0000000002 /* ComponentSecurityTests.swift */,
 				51AA00000000000000000007 /* QuickLookHTMLTests.swift */,
 				51AA00000000000000000064 /* EmailMessageTests.swift */,
 			);
@@ -482,6 +485,7 @@ A1111111 /* zMD.app */,
 			files = (
 				E77A00000000000000000202 /* InlineMarkdownTests.swift in Sources */,
 				84B9A8D6DB385775F9778A9E /* MarkdownParserTests.swift in Sources */,
+				C0A11E5E7E5A3C0000000001 /* ComponentSecurityTests.swift in Sources */,
 				51AA00000000000000000018 /* QuickLookHTML.swift in Sources */,
 				51AA00000000000000000019 /* QuickLookHTMLTests.swift in Sources */,
 				51AA00000000000000000063 /* EmailMessage.swift in Sources */,

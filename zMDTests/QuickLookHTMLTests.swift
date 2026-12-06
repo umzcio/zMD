@@ -146,4 +146,87 @@ nonisolated final class QuickLookHTMLTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("zmd-ql-missing-\(UUID().uuidString).md")
         XCTAssertThrowsError(try QuickLookHTML.readPrefix(of: url))
     }
+
+    // MARK: - Display-math rewrite is linear (security finding, 2026-12)
+
+    /// The pre-2026-12 implementation (whole-string replaceSubrange per carrier), kept as the
+    /// reference the one-pass rewrite must match byte for byte.
+    private static func referenceReplaceDisplayMath(in text: String) -> String {
+        let pattern = #"<script\s+type="math/tex[^"]*"\s*>(.*?)</script\s*>"#
+        let regex = try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators])
+        var result = text
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in matches.reversed() {
+            guard let whole = Range(match.range, in: result),
+                  let body = Range(match.range(at: 1), in: result) else { continue }
+            let latex = result[body].replacingOccurrences(of: "<\\/", with: "</", options: .literal)
+            result.replaceSubrange(whole, with: "<pre class=\"math-source\"><code>\(QuickLookHTML.escapeHTML(latex))</code></pre>")
+        }
+        return result
+    }
+
+    func testDisplayMathRewriteMatchesThePreviousOutput() {
+        let markdown = """
+        # Ünïcode 🎉 title
+
+        $$
+        a < b \\& </script> é 😀
+        $$
+
+        Text with $inline$ math and émoji 😀 between.
+
+        $$x^2$$
+
+        $$ \\frac{1}{2} > 0 $$
+        """
+        let html = MarkdownParser.shared.toHTML(markdown, includeStyles: true)
+        XCTAssertEqual(QuickLookHTML.replaceDisplayMathScripts(in: html), Self.referenceReplaceDisplayMath(in: html))
+        let safe = QuickLookHTML.makeOfflineSafe(html)
+        XCTAssertFalse(safe.lowercased().contains("<script"))
+        XCTAssertTrue(safe.contains("a &lt; b \\&amp; &lt;/script&gt; é 😀"))
+        XCTAssertEqual(QuickLookHTML.replaceDisplayMathScripts(in: "no carriers"), "no carriers")
+    }
+
+    private func carriers(_ count: Int, body: String) -> String {
+        let one = "<div class=\"math-display\"><script type=\"math/tex; mode=display\">\(body)</script></div>\n"
+        return "<html><head></head><body>\n" + String(repeating: one, count: count) + "</body></html>"
+    }
+
+    private func timeOfflineSafe(_ html: String) -> TimeInterval {
+        let start = Date()
+        let out = QuickLookHTML.makeOfflineSafe(html)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertFalse(out.contains("<script"))
+        return elapsed
+    }
+
+    func testDisplayMathRewriteIsLinearInBlockCount() {
+        for body in ["x_1 + y <\\/b>", "é ∑ 😀 <\\/b>"] {
+            let small = carriers(20_000, body: body)
+            let large = carriers(40_000, body: body)
+            let smallTime = timeOfflineSafe(small)
+            let largeTime = timeOfflineSafe(large)
+            // Quadratic: 40k carriers in ~3 MB of HTML took minutes. Linear: well under a second.
+            XCTAssertLessThan(largeTime, 10, "display-math rewrite must be linear")
+            XCTAssertLessThan(largeTime, smallTime * 4 + 1, "doubling the carriers must not quadruple the time")
+            let out = QuickLookHTML.makeOfflineSafe(carriers(3, body: body))
+            XCTAssertEqual(out.components(separatedBy: "<pre class=\"math-source\"><code>").count - 1, 3)
+            XCTAssertTrue(out.contains("&lt;/b&gt;</code></pre>"))
+        }
+    }
+
+    func testManyOneLineDisplayMathBlocksPreviewQuickly() {
+        let markdown = String(repeating: "$$a_1$$\n", count: 30_000)
+        let start = Date()
+        let html = QuickLookHTML.makeOfflineSafe(MarkdownParser.shared.toHTML(markdown, includeStyles: true))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+        XCTAssertFalse(html.contains("<script"))
+    }
+
+    func testPlainSourceFallbackIsEscapedAndScriptFree() {
+        let page = QuickLookHTML.makeOfflineSafe(QuickLookHTML.plainSourceHTML("<script>alert(1)</script> & $$x$$"))
+        XCTAssertFalse(page.contains("<script"))
+        XCTAssertTrue(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; $$x$$"))
+        XCTAssertTrue(page.contains("Content-Security-Policy"))
+    }
 }

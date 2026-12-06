@@ -26,10 +26,10 @@ class WebRenderer: NSObject {
     }()
 
     /// Estimated in-memory byte cost of a rendered image, so the cache's totalCostLimit is
-    /// actually enforced (setObject without a cost leaves the byte cap inert).
+    /// actually enforced (setObject without a cost leaves the byte cap inert). Counted in
+    /// pixels, not points: a 2x snapshot holds four times what its point size suggests.
     private static func imageCost(_ image: NSImage) -> Int {
-        let size = image.size
-        return max(1, Int(size.width) * Int(size.height) * 4)
+        RenderBounds.byteCost(of: image)
     }
     private var pendingMermaid: [(String, (NSImage?) -> Void)] = []
     private var pendingKatex: [(String, Bool, Bool, (NSImage?) -> Void)] = []
@@ -88,10 +88,9 @@ class WebRenderer: NSObject {
         <script src="\(CDN.mermaidJS)" integrity="\(CDN.mermaidJSIntegrity)" crossorigin="anonymous"></script>
         <style>
             body { background: white; margin: 0; padding: 16px; }
-            #container { font-family: -apple-system, sans-serif; }
+            .container { font-family: -apple-system, sans-serif; }
         </style>
         </head><body>
-        <div id="container"></div>
         <script>
             // L5: post mermaidReady from window.onload (which fires even when the CDN <script>
             // fails to load — offline or SRI mismatch), and guard mermaid.initialize. Previously
@@ -109,11 +108,25 @@ class WebRenderer: NSObject {
                 window.webkit.messageHandlers.mermaidReady.postMessage('ready');
             };
 
-            async function renderMermaid(code) {
+            // Every result carries the request id Swift passed in, so a late result (after the
+            // watchdog gave up on it) can never complete another item. Each render gets its own
+            // container and Mermaid element id, so overlapping renders never read each other's
+            // SVG. The canvas is capped at MAX_DIM per side and MAX_AREA pixels whatever size the
+            // diagram lays out at: a larger diagram is scaled down, an absurd one is refused.
+            const MAX_DIM = \(Int(RenderBounds.maxCanvasDimension));
+            const MAX_AREA = \(Int(RenderBounds.maxCanvasArea));
+            const MIN_SCALE = \(RenderBounds.minCanvasScale);
+            async function renderMermaid(id, code) {
+                const container = document.createElement('div');
+                container.className = 'container';
+                document.body.appendChild(container);
+                const finish = function(msg) {
+                    container.remove();
+                    msg.id = id;
+                    window.webkit.messageHandlers.mermaidResult.postMessage(JSON.stringify(msg));
+                };
                 try {
-                    const container = document.getElementById('container');
-                    container.innerHTML = '';
-                    const { svg } = await mermaid.render('diagram', code);
+                    const { svg } = await mermaid.render('diagram-' + id, code);
                     container.innerHTML = svg;
 
                     // Wait for rendering
@@ -121,13 +134,16 @@ class WebRenderer: NSObject {
 
                     // Convert SVG to canvas to get PNG
                     const svgEl = container.querySelector('svg');
-                    if (!svgEl) { window.webkit.messageHandlers.mermaidResult.postMessage('ERROR'); return; }
+                    if (!svgEl) { finish({ error: 'no svg' }); return; }
 
                     const bbox = svgEl.getBoundingClientRect();
+                    const w = bbox.width, h = bbox.height;
+                    if (!(isFinite(w) && isFinite(h) && w > 0 && h > 0)) { finish({ error: 'empty' }); return; }
+                    const scale = Math.min(2, MAX_DIM / w, MAX_DIM / h, Math.sqrt(MAX_AREA / (w * h)));
+                    if (!(scale >= MIN_SCALE)) { finish({ error: 'too large' }); return; }
                     const canvas = document.createElement('canvas');
-                    const scale = 2;
-                    canvas.width = bbox.width * scale;
-                    canvas.height = bbox.height * scale;
+                    canvas.width = Math.max(1, Math.floor(w * scale));
+                    canvas.height = Math.max(1, Math.floor(h * scale));
                     const ctx = canvas.getContext('2d');
                     ctx.scale(scale, scale);
 
@@ -138,16 +154,15 @@ class WebRenderer: NSObject {
                     img.onload = function() {
                         ctx.drawImage(img, 0, 0);
                         URL.revokeObjectURL(url);
-                        const dataURL = canvas.toDataURL('image/png');
-                        window.webkit.messageHandlers.mermaidResult.postMessage(dataURL);
+                        finish({ data: canvas.toDataURL('image/png') });
                     };
                     img.onerror = function() {
                         URL.revokeObjectURL(url);
-                        window.webkit.messageHandlers.mermaidResult.postMessage('ERROR');
+                        finish({ error: 'image' });
                     };
                     img.src = url;
                 } catch(e) {
-                    window.webkit.messageHandlers.mermaidResult.postMessage('ERROR:' + e.message);
+                    finish({ error: String(e && e.message) });
                 }
             }
         </script>
@@ -198,7 +213,8 @@ class WebRenderer: NSObject {
             return
         }
 
-        self.activeMermaidCompletion = { [weak self] image in
+        let id = makeRenderID()
+        activeMermaid.start(id: id) { [weak self] image in
             if let image = image {
                 self?.imageCache.setObject(image, forKey: item.key as NSString, cost: Self.imageCost(image))
             }
@@ -206,29 +222,48 @@ class WebRenderer: NSObject {
             self?.isMermaidRendering = false
             self?.processNextMermaidRender()
         }
-        startWatchdog(for: .mermaid)
+        startWatchdog(for: .mermaid, id: id)
 
         // L1: prefix with `void` so the statement result is `undefined`. renderMermaid is an async
         // JS function; without `void`, the call evaluates to a Promise that WKWebView cannot
         // serialize, so this completion fires with WKError 5 on EVERY render while the JS keeps
         // running and posts its result later via the mermaidResult handler. That advanced the queue
-        // early, overwrote activeMermaidCompletion with the next item's closure, and delivered one
+        // early, overwrote the active completion with the next item's closure, and delivered one
         // diagram's PNG to the wrong item — poisoning the SHA256 image cache for the session. With
         // `void`, this completion only fires on a genuine JS error.
-        webView.evaluateJavaScript("void renderMermaid(\(codeLiteral))") { [weak self] _, error in
+        webView.evaluateJavaScript("void renderMermaid(\(id), \(codeLiteral))") { [weak self] _, error in
             if error != nil {
-                // Genuine error: drop the active completion so a late mermaidResult cannot invoke it
-                // for the wrong item, then fail this item and advance the queue.
-                self?.cancelWatchdog(for: .mermaid)
-                self?.activeMermaidCompletion = nil
-                item.completion(nil)
-                self?.isMermaidRendering = false
-                self?.processNextMermaidRender()
+                // Genuine error: fail this request (only if it is still the active one) and
+                // advance the queue. A late mermaidResult for it then carries a stale id.
+                self?.takeCompletion(for: .mermaid, id: id)?(nil)
             }
         }
     }
 
-    private var activeMermaidCompletion: ((NSImage?) -> Void)?
+    /// The request whose result the Mermaid page is expected to post next.
+    private var activeMermaid = ActiveRender<(NSImage?) -> Void>()
+    private var lastRenderID = 0
+
+    private func makeRenderID() -> Int {
+        lastRenderID &+= 1
+        return lastRenderID
+    }
+
+    /// Takes the completion of the active request on `pipeline`, but only when `id` is that
+    /// request's id (nil takes whatever is active: process termination). The slot and the
+    /// watchdog are cleared BEFORE the caller invokes the completion. The completion starts the
+    /// next queued item synchronously and stores that item's completion in the same slot, so
+    /// clearing the slot afterwards (as this code used to) wiped it, and rendering stalled for
+    /// the rest of the session.
+    private func takeCompletion(for pipeline: RenderPipeline, id: Int?) -> ((NSImage?) -> Void)? {
+        let taken: ((NSImage?) -> Void)?
+        switch pipeline {
+        case .mermaid: taken = activeMermaid.take(id: id)
+        case .katex: taken = activeKatex.take(id: id)
+        }
+        if taken != nil { cancelWatchdog(for: pipeline) }
+        return taken
+    }
 
     // MARK: - Render watchdog
 
@@ -243,13 +278,13 @@ class WebRenderer: NSObject {
     private var mermaidWatchdogTimer: Timer?
     private var katexWatchdogTimer: Timer?
 
-    private func startWatchdog(for pipeline: RenderPipeline) {
+    private func startWatchdog(for pipeline: RenderPipeline, id: Int) {
         // `self?.method()` rather than `guard let self` inside the Task — the guard-let form is
         // rejected as "reference to captured var 'self'" by the older Swift toolchain CI builds
         // with.
         let timer = Timer.scheduledTimer(withTimeInterval: Self.renderWatchdogTimeout, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.watchdogFired(for: pipeline)
+                self?.watchdogFired(for: pipeline, id: id)
             }
         }
         switch pipeline {
@@ -263,21 +298,10 @@ class WebRenderer: NSObject {
     }
 
     /// Consuming the active completion fails the item, resets the isRendering flag, and
-    /// advances the queue; a late result for the timed-out item is then ignored because the
-    /// completion is already nil.
-    private func watchdogFired(for pipeline: RenderPipeline) {
-        switch pipeline {
-        case .mermaid:
-            if let cb = activeMermaidCompletion {
-                activeMermaidCompletion = nil
-                cb(nil)
-            }
-        case .katex:
-            if let cb = activeKatexCompletion {
-                activeKatexCompletion = nil
-                cb(nil)
-            }
-        }
+    /// advances the queue. A late result for the timed-out item carries its own id, which is
+    /// no longer the active one, so it is dropped instead of completing the next item.
+    private func watchdogFired(for pipeline: RenderPipeline, id: Int) {
+        takeCompletion(for: pipeline, id: id)?(nil)
     }
 
     private func cancelWatchdog(for pipeline: RenderPipeline) {
@@ -303,8 +327,7 @@ class WebRenderer: NSObject {
             let pending = pendingMermaid
             pendingMermaid = []
             pending.forEach { $0.1(nil) }
-            if let cb = activeMermaidCompletion {
-                activeMermaidCompletion = nil
+            if let cb = takeCompletion(for: .mermaid, id: nil) {
                 cb(nil)            // resets isMermaidRendering, advances (and drains) the queue
             } else {
                 processNextMermaidRender()
@@ -316,8 +339,7 @@ class WebRenderer: NSObject {
             let pending = pendingKatex
             pendingKatex = []
             pending.forEach { $0.3(nil) }
-            if let cb = activeKatexCompletion {
-                activeKatexCompletion = nil
+            if let cb = takeCompletion(for: .katex, id: nil) {
                 cb(nil)
             } else {
                 processNextKatexRender()
@@ -385,35 +407,45 @@ class WebRenderer: NSObject {
         <style>
             html, body { background: transparent; margin: 0; padding: 0; }
             /* color is set per-render via JS based on the user's current macOS appearance */
-            #container { display: inline-block; padding: 1px 2px; font-size: 14px; }
+            .container { display: inline-block; padding: 1px 2px; font-size: 14px; }
         </style>
         </head><body>
-        <div id="container"></div>
         <script>
             window.onload = function() {
                 window.webkit.messageHandlers.katexReady.postMessage('ready');
             };
 
-            function renderMath(latex, displayMode, isDark) {
+            // Results carry the request id (see renderMermaid). Only one container exists at a
+            // time: a new render removes the old one, so a superseded render measures nothing.
+            // maxSize caps user-specified sizes (rules, kerns, …) in em; Swift also refuses to
+            // snapshot a rect beyond RenderBounds whatever the layout came to.
+            function renderMath(id, latex, displayMode, isDark) {
+                const post = function(msg) {
+                    msg.id = id;
+                    window.webkit.messageHandlers.katexResult.postMessage(JSON.stringify(msg));
+                };
                 try {
-                    const container = document.getElementById('container');
-                    container.innerHTML = '';
+                    document.querySelectorAll('.container').forEach(function(e) { e.remove(); });
+                    const container = document.createElement('div');
+                    container.className = 'container';
+                    document.body.appendChild(container);
                     container.style.color = isDark ? '#e8e8e8' : '#1a1a1a';
                     katex.render(latex, container, {
                         displayMode: displayMode,
-                        throwOnError: false
+                        throwOnError: false,
+                        maxSize: \(RenderBounds.katexMaxSizeEm),
+                        maxExpand: \(RenderBounds.katexMaxExpand)
                     });
                     // setTimeout instead of requestAnimationFrame — RAF callbacks don't fire in
                     // headless WKWebViews (no display loop). 16ms is enough for layout/font-metric
                     // calculations to settle.
                     setTimeout(function() {
+                        if (!container.isConnected) { post({ error: 'superseded' }); return; }
                         const r = container.getBoundingClientRect();
-                        window.webkit.messageHandlers.katexResult.postMessage(JSON.stringify({
-                            x: r.left, y: r.top, w: r.width, h: r.height
-                        }));
+                        post({ x: r.left, y: r.top, w: r.width, h: r.height });
                     }, 16);
                 } catch(e) {
-                    window.webkit.messageHandlers.katexResult.postMessage('ERROR:' + e.message);
+                    post({ error: String(e && e.message) });
                 }
             }
         </script>
@@ -458,7 +490,8 @@ class WebRenderer: NSObject {
             return
         }
 
-        self.activeKatexCompletion = { [weak self] image in
+        let id = makeRenderID()
+        activeKatex.start(id: id) { [weak self] image in
             if let image = image {
                 self?.imageCache.setObject(image, forKey: item.key as NSString, cost: Self.imageCost(image))
             }
@@ -466,33 +499,21 @@ class WebRenderer: NSObject {
             self?.isKatexRendering = false
             self?.processNextKatexRender()
         }
-        startWatchdog(for: .katex)
+        startWatchdog(for: .katex, id: id)
 
         // Pass the isDark flag through to JS so the rendered glyph color matches the user's
         // current appearance. Light text on dark themes (and vice versa) — the WebView is
         // transparent so the text-color in the snapshot is what actually shows over the
         // surrounding NSTextView.
-        webView.evaluateJavaScript("renderMath(\(latexLiteral), \(item.displayMode), \(item.isDark))") { [weak self] _, error in
+        webView.evaluateJavaScript("void renderMath(\(id), \(latexLiteral), \(item.displayMode), \(item.isDark))") { [weak self] _, error in
             if error != nil {
-                self?.cancelWatchdog(for: .katex)
-                self?.activeKatexCompletion = nil
-                item.completion(nil)
-                self?.isKatexRendering = false
-                self?.processNextKatexRender()
+                self?.takeCompletion(for: .katex, id: id)?(nil)
             }
         }
     }
 
-    private var activeKatexCompletion: ((NSImage?) -> Void)?
-
-    /// Decoded payload posted from the KaTeX WebView's JS — the rendered math container's
-    /// bounding rect, which Swift then passes to `WKWebView.takeSnapshot`.
-    private struct KatexRect: Decodable {
-        let x: CGFloat
-        let y: CGFloat
-        let w: CGFloat
-        let h: CGFloat
-    }
+    /// The request whose result the KaTeX page is expected to post next.
+    private var activeKatex = ActiveRender<(NSImage?) -> Void>()
 
     // MARK: - Base64 Decode Helper
 
@@ -527,13 +548,13 @@ extension WebRenderer: WKScriptMessageHandler {
             }
 
         case "mermaidResult":
-            cancelWatchdog(for: .mermaid)
-            if let image = imageFromBase64DataURL(bodyString) {
-                activeMermaidCompletion?(image)
-            } else {
-                activeMermaidCompletion?(nil)
+            guard let message = RenderMessage.decode(bodyString), activeMermaid.id == message.id else { return }
+            var image: NSImage?
+            if message.error == nil, let data = message.data, let decoded = imageFromBase64DataURL(data),
+               RenderBounds.acceptsBitmap(decoded) {
+                image = decoded
             }
-            activeMermaidCompletion = nil
+            takeCompletion(for: .mermaid, id: message.id)?(image)
 
         case "katexReady":
             _zmdNoop("[WebRenderer] katexReady — flushing \(pendingKatex.count) pending render(s)")
@@ -545,31 +566,22 @@ extension WebRenderer: WKScriptMessageHandler {
             }
 
         case "katexResult":
-            cancelWatchdog(for: .katex)
-            _zmdNoop("[WebRenderer] katexResult received, body: \(bodyString.prefix(200))")
-            if bodyString.hasPrefix("ERROR") {
-                _zmdNoop("[WebRenderer] katexResult ERROR")
-                activeKatexCompletion?(nil)
-                activeKatexCompletion = nil
-                return
-            }
-            guard let rectData = bodyString.data(using: .utf8),
-                  let rect = try? JSONDecoder().decode(KatexRect.self, from: rectData),
-                  rect.w > 0, rect.h > 0,
+            guard let message = RenderMessage.decode(bodyString), activeKatex.id == message.id else { return }
+            guard message.error == nil,
+                  let x = message.x, let y = message.y, let w = message.w, let h = message.h,
+                  let rect = RenderBounds.snapshotRect(x: x, y: y, width: w, height: h),
                   let webView = katexWebView else {
-                _zmdNoop("[WebRenderer] katexResult parse FAILED or webview nil")
-                activeKatexCompletion?(nil)
-                activeKatexCompletion = nil
+                takeCompletion(for: .katex, id: message.id)?(nil)
                 return
             }
-            _zmdNoop("[WebRenderer] takeSnapshot rect=\(rect.x),\(rect.y),\(rect.w),\(rect.h) webView.window=\(String(describing: webView.window))")
+            // The watchdog keeps running until the snapshot comes back, and the completion is
+            // taken by id then, so a snapshot that outlives its request completes nothing.
             let snapshotConfig = WKSnapshotConfiguration()
-            snapshotConfig.rect = CGRect(x: rect.x, y: rect.y, width: rect.w + 1, height: rect.h)
-            let cb = activeKatexCompletion
-            activeKatexCompletion = nil
-            webView.takeSnapshot(with: snapshotConfig) { image, error in
-                _zmdNoop("[WebRenderer] takeSnapshot result image=\(image != nil) error=\(String(describing: error))")
-                cb?(image)
+            snapshotConfig.rect = rect
+            let id = message.id
+            webView.takeSnapshot(with: snapshotConfig) { [weak self] image, _ in
+                let accepted = image.flatMap { RenderBounds.acceptsBitmap($0) ? $0 : nil }
+                self?.takeCompletion(for: .katex, id: id)?(accepted)
             }
 
         default:
@@ -604,4 +616,106 @@ extension WebRenderer: WKNavigationDelegate {
 
 extension Notification.Name {
     static let diagramRendered = Notification.Name("diagramRendered")
+}
+
+// MARK: - Render bookkeeping (pure, unit-tested)
+
+/// The single in-flight request of one render pipeline: its id and completion. `take(id:)` hands
+/// the completion out once, and only for the matching id, so a result that arrives after its
+/// request timed out (and another took its place) is ignored.
+nonisolated struct ActiveRender<Callback> {
+    private(set) var id: Int?
+    private var callback: Callback?
+
+    mutating func start(id: Int, callback: Callback) {
+        self.id = id
+        self.callback = callback
+    }
+
+    /// The completion if `id` names the active request (nil matches any), clearing the slot.
+    mutating func take(id: Int?) -> Callback? {
+        guard let active = self.id, id == nil || id == active, let callback else { return nil }
+        self.id = nil
+        self.callback = nil
+        return callback
+    }
+}
+
+/// A message posted by the Mermaid or KaTeX page: the request id plus a PNG data URL (Mermaid),
+/// a rect to snapshot (KaTeX) or an error.
+nonisolated struct RenderMessage: Decodable, Equatable {
+    let id: Int
+    var data: String?
+    var error: String?
+    var x: Double?
+    var y: Double?
+    var w: Double?
+    var h: Double?
+
+    static func decode(_ body: String) -> RenderMessage? {
+        guard let data = body.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(RenderMessage.self, from: data)
+    }
+}
+
+/// Upper bounds on what one math or diagram render may allocate. The layout comes from the
+/// document, so without these a few hundred em of rules or a huge diagram asked WebKit for a
+/// snapshot or canvas of any size (security finding, 2026-12).
+nonisolated enum RenderBounds {
+    /// KaTeX: user-specified sizes are capped at this many em, macro expansion at this count.
+    static let katexMaxSizeEm = 20
+    static let katexMaxExpand = 1000
+    /// KaTeX snapshot rect, in points.
+    static let maxSnapshotDimension: Double = 4096
+    static let maxSnapshotArea: Double = 2048 * 2048
+    /// Mermaid canvas, in pixels. Larger diagrams are scaled down to fit; one that would need a
+    /// scale below `minCanvasScale` is refused.
+    static let maxCanvasDimension: Double = 8192
+    static let maxCanvasArea: Double = 4096 * 4096
+    static let minCanvasScale = 0.1
+    /// Any decoded result bitmap, in pixels. A 2x snapshot of the largest rect, or the largest
+    /// Mermaid canvas, is about 4096 x 4096 pixels; this leaves room for a 3x display.
+    static let maxBitmapDimension = 8192 + 2
+    static let maxBitmapArea = 4096 * 4096 * 2
+
+    /// The snapshot rect for a KaTeX layout, or nil when it is empty, not finite, or too large.
+    static func snapshotRect(x: Double, y: Double, width: Double, height: Double) -> CGRect? {
+        guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              width > 0, height > 0,
+              width <= maxSnapshotDimension, height <= maxSnapshotDimension,
+              width * height <= maxSnapshotArea else { return nil }
+        return CGRect(x: x, y: y, width: width + 1, height: height)
+    }
+
+    static func acceptsBitmap(pixelsWide: Int, pixelsHigh: Int) -> Bool {
+        guard pixelsWide > 0, pixelsHigh > 0,
+              pixelsWide <= maxBitmapDimension, pixelsHigh <= maxBitmapDimension else { return false }
+        return pixelsWide * pixelsHigh <= maxBitmapArea
+    }
+
+    /// Bytes `image` occupies decoded: the largest representation's pixels x 4, or, when no
+    /// representation reports pixels, the point size at 2x (x 4 pixels per point, x 4 bytes).
+    static func byteCost(of image: NSImage) -> Int {
+        let pixels = image.representations
+            .map { rep -> Int in
+                guard rep.pixelsWide > 0, rep.pixelsHigh > 0 else { return 0 }
+                return rep.pixelsWide.multipliedReportingOverflow(by: rep.pixelsHigh).partialValue
+            }
+            .max() ?? 0
+        if pixels > 0 { return max(1, pixels.multipliedReportingOverflow(by: 4).partialValue) }
+        let points = Double(image.size.width) * Double(image.size.height)
+        guard points.isFinite, points > 0 else { return 1 }
+        return Int(min(points * 16, Double(Int.max / 2)))
+    }
+
+    static func acceptsBitmap(_ image: NSImage) -> Bool {
+        let reps = image.representations
+        guard !reps.isEmpty else { return false }
+        return reps.allSatisfy { rep in
+            // Some representations report no pixel counts; fall back to the point size at 2x.
+            let w = rep.pixelsWide > 0 ? rep.pixelsWide : Int(min(rep.size.width * 2, 1e9))
+            let h = rep.pixelsHigh > 0 ? rep.pixelsHigh : Int(min(rep.size.height * 2, 1e9))
+            return acceptsBitmap(pixelsWide: w, pixelsHigh: h)
+        }
+    }
 }

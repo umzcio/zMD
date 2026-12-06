@@ -182,7 +182,7 @@ class FolderManager: ObservableObject {
 
     // MARK: - File Tree
 
-    private nonisolated static func buildTree(at url: URL, relativeTo root: URL) -> [FileTreeItem] {
+    nonisolated static func buildTree(at url: URL, relativeTo root: URL) -> [FileTreeItem] {
         let fileManager = FileManager.default
         guard let contents = try? fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
             return []
@@ -217,7 +217,11 @@ class FolderManager: ObservableObject {
                 }
             } else {
                 let ext = item.pathExtension.lowercased()
-                if ext == "md" || ext == "markdown" || DocumentManager.emailExtensions.contains(ext) {
+                // Only regular files (a symlink counts when its target is one). A FIFO, socket or
+                // device named *.md used to be listed, and opening or searching it blocked
+                // forever on open(2) (security finding, 2026-12).
+                if ext == "md" || ext == "markdown" || DocumentManager.emailExtensions.contains(ext),
+                   FolderSearch.isRegularFile(item) {
                     files.append(FileTreeItem(
                         id: relativePath,
                         url: item,
@@ -353,8 +357,26 @@ nonisolated enum FolderSearch {
         return (prefix + body, prefix.count + (matchOffset - windowStart))
     }
 
-    private static func readText(_ url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    /// True when `url` (following symlinks) is a regular file. `stat` never blocks, whatever
+    /// the path names.
+    static func isRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// The file's text, or nil when it is not a regular file. The open is non-blocking and the
+    /// type is checked on the opened descriptor: a plain blocking open of a FIFO with no writer
+    /// never returned, which parked the search worker for good (security finding, 2026-12).
+    static func readText(_ url: URL) -> String? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         // One byte past the cap tells us the file continues (so a cut UTF-8 tail is expected).
         guard let raw = try? handle.read(upToCount: maxFileBytes + 1), !raw.isEmpty else { return nil }

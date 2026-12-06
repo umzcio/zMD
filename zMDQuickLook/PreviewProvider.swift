@@ -41,12 +41,22 @@ nonisolated final class PreviewProvider: QLPreviewProvider, QLPreviewingControll
             truncated = truncated || capped.truncated
         }
 
-        var html = QuickLookHTML.makeOfflineSafe(
-            MarkdownParser.shared.toHTML(markdown, includeStyles: true)
-        )
+        // Quick Look cancels the request when the user moves on; stop between stages instead of
+        // finishing a preview nobody will see.
+        try Task.checkCancellation()
+        var rendered = MarkdownParser.shared.toHTML(markdown, includeStyles: true)
+        try Task.checkCancellation()
+        if rendered.utf8.count > QuickLookHTML.maxPostProcessedHTMLBytes {
+            // Bounded work: a document that renders to an outsized page (thousands of one-line
+            // `$$` blocks, say) is shown as its source text instead.
+            rendered = QuickLookHTML.plainSourceHTML(markdown)
+            truncated = true
+        }
+        var html = QuickLookHTML.makeOfflineSafe(rendered)
         if truncated {
             html = QuickLookHTML.appendingTruncationNotice(to: html)
         }
+        try Task.checkCancellation()
         let htmlData = Data(html.utf8)
 
         // contentSize is only a hint for the initial panel size; the HTML reflows to fit.
