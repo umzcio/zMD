@@ -678,8 +678,26 @@ nonisolated final class MarkdownParser: Sendable {
 
     // MARK: - HTML Conversion
 
+    /// What `toHTML` does with the parts whose HTML depends on where the output goes. Export
+    /// decides these while the HTML is generated, because every regex pass over finished HTML
+    /// (or over the markdown before parsing) was a security finding: such passes cannot tell
+    /// markup from text inside attributes, math bodies or email bodies (2026-12).
+    struct HTMLRendering {
+        /// Replaces each math expression the parser recognizes (an inline `.math` token or a
+        /// `.displayMath` block) with this HTML. `nil` emits KaTeX carriers for a browser.
+        var math: ((_ latex: String, _ display: Bool) -> String)?
+        /// Maps an image source, already through `sanitizeURLScheme`, to the `src` to emit
+        /// (unescaped), or nil to leave the image out.
+        var imageSource: (String) -> String? = { $0 }
+        /// Leaves out every `<script>` and `<link>`, for `NSAttributedString`'s importer.
+        var omitScripts = false
+
+        static var standard: HTMLRendering { HTMLRendering() }
+    }
+
+
     /// Convert markdown to full HTML document with styles
-    func toHTML(_ markdown: String, includeStyles: Bool = true) -> String {
+    func toHTML(_ markdown: String, includeStyles: Bool = true, rendering: HTMLRendering = .standard) -> String {
         let elements = parse(markdown)
         let hasMermaid = elements.contains(where: { if case .mermaidBlock = $0 { return true } else { return false } })
         let hasMath = elements.contains(where: { if case .displayMath = $0 { return true } else { return false } })
@@ -692,12 +710,12 @@ nonisolated final class MarkdownParser: Sendable {
             <meta charset="UTF-8">
         """
 
-        if hasMermaid {
+        if hasMermaid && !rendering.omitScripts {
             html += "\n    <script src=\"\(CDN.mermaidJS)\" integrity=\"\(CDN.mermaidJSIntegrity)\" crossorigin=\"anonymous\"></script>"
             html += "\n    <script>mermaid.initialize({startOnLoad: true});</script>"
         }
 
-        if hasMath {
+        if hasMath && rendering.math == nil && !rendering.omitScripts {
             html += "\n    <link rel=\"stylesheet\" href=\"\(CDN.katexCSS)\" integrity=\"\(CDN.katexCSSIntegrity)\" crossorigin=\"anonymous\">"
             html += "\n    <script src=\"\(CDN.katexJS)\" integrity=\"\(CDN.katexJSIntegrity)\" crossorigin=\"anonymous\"></script>"
             html += "\n    <script src=\"\(CDN.katexAutoRenderJS)\" integrity=\"\(CDN.katexAutoRenderJSIntegrity)\" crossorigin=\"anonymous\"></script>"
@@ -853,34 +871,34 @@ nonisolated final class MarkdownParser: Sendable {
         <body>
         """
 
-        html += toHTMLBody(markdown)
+        html += elements.map { elementToHTML($0, rendering) }.joined()
         html += "\n</body>\n</html>"
 
         return html
     }
 
     /// Convert markdown to HTML body content only (no wrapper)
-    func toHTMLBody(_ markdown: String) -> String {
+    func toHTMLBody(_ markdown: String, rendering: HTMLRendering = .standard) -> String {
         let elements = parse(markdown)
-        return elements.map { elementToHTML($0) }.joined()
+        return elements.map { elementToHTML($0, rendering) }.joined()
     }
 
-    private func elementToHTML(_ element: Element) -> String {
+    private func elementToHTML(_ element: Element, _ rendering: HTMLRendering) -> String {
         switch element {
         case .heading1(let text):
-            return "<h1>\(formatInlineHTML(text))</h1>\n"
+            return "<h1>\(formatInlineHTML(rendering, text))</h1>\n"
         case .heading2(let text):
-            return "<h2>\(formatInlineHTML(text))</h2>\n"
+            return "<h2>\(formatInlineHTML(rendering, text))</h2>\n"
         case .heading3(let text):
-            return "<h3>\(formatInlineHTML(text))</h3>\n"
+            return "<h3>\(formatInlineHTML(rendering, text))</h3>\n"
         case .heading4(let text):
-            return "<h4>\(formatInlineHTML(text))</h4>\n"
+            return "<h4>\(formatInlineHTML(rendering, text))</h4>\n"
         case .heading5(let text):
-            return "<h5>\(formatInlineHTML(text))</h5>\n"
+            return "<h5>\(formatInlineHTML(rendering, text))</h5>\n"
         case .heading6(let text):
-            return "<h6>\(formatInlineHTML(text))</h6>\n"
+            return "<h6>\(formatInlineHTML(rendering, text))</h6>\n"
         case .paragraph(let text):
-            return "<p>\(formatInlineHTML(text))</p>\n"
+            return "<p>\(formatInlineHTML(rendering, text))</p>\n"
         case .frontmatter(let lines):
             var html = "<div class=\"frontmatter\"><table>\n"
             for line in lines {
@@ -914,11 +932,11 @@ nonisolated final class MarkdownParser: Sendable {
             for item in items {
                 let style = item.level > 0 ? " style=\"margin-left: \(item.level * 20)px\"" : ""
                 if item.text.hasPrefix("[ ] ") {
-                    html += "<li\(style)>☐ \(formatInlineHTML(String(item.text.dropFirst(4))))</li>\n"
+                    html += "<li\(style)>☐ \(formatInlineHTML(rendering, String(item.text.dropFirst(4))))</li>\n"
                 } else if item.text.hasPrefix("[x] ") || item.text.hasPrefix("[X] ") {
-                    html += "<li\(style)>☑ \(formatInlineHTML(String(item.text.dropFirst(4))))</li>\n"
+                    html += "<li\(style)>☑ \(formatInlineHTML(rendering, String(item.text.dropFirst(4))))</li>\n"
                 } else {
-                    html += "<li\(style)>\(formatInlineHTML(item.text))</li>\n"
+                    html += "<li\(style)>\(formatInlineHTML(rendering, item.text))</li>\n"
                 }
             }
             html += "</\(firstTag)>\n"
@@ -937,6 +955,9 @@ nonisolated final class MarkdownParser: Sendable {
             // literal bytes "</" regardless of context, so raw LaTeX containing "</script>" would
             // otherwise inject markup into the exported HTML. The backslash is ignored by KaTeX's
             // TeX parser, so the rendered math is unchanged.
+            if let math = rendering.math {
+                return "<div class=\"math-display\">\(math(latex, true))</div>\n"
+            }
             let safeLatex = latex.replacingOccurrences(of: "</", with: "<\\/", options: .literal)
             return "<div class=\"math-display\"><script type=\"math/tex; mode=display\">\(safeLatex)</script></div>\n"
         case .table(let rows):
@@ -951,10 +972,10 @@ nonisolated final class MarkdownParser: Sendable {
                 let trimmed = row.map { $0.trimmingCharacters(in: .whitespaces) }
                 if row.count > 1, !trimmed[0].isEmpty,
                    trimmed.dropFirst().allSatisfy({ $0.isEmpty }) {
-                    html += "<\(tag) colspan=\"\(row.count)\">\(formatInlineHTML(row[0]))</\(tag)>"
+                    html += "<\(tag) colspan=\"\(row.count)\">\(formatInlineHTML(rendering, row[0]))</\(tag)>"
                 } else {
                     for cell in row {
-                        html += "<\(tag)>\(formatInlineHTML(cell))</\(tag)>"
+                        html += "<\(tag)>\(formatInlineHTML(rendering, cell))</\(tag)>"
                     }
                 }
                 html += "</tr>\n"
@@ -964,15 +985,16 @@ nonisolated final class MarkdownParser: Sendable {
         case .image(let alt, let path):
             // C3: also clean image src — javascript: / vbscript: are not normally seen for
             // <img> but defense-in-depth. Allows http/https/file/relative/data:image.
-            return "<img src=\"\(escapeHTML(Self.sanitizeURLScheme(path)))\" alt=\"\(escapeHTML(alt))\">\n"
+            guard let source = rendering.imageSource(Self.sanitizeURLScheme(path)) else { return "" }
+            return "<img src=\"\(escapeHTML(source))\" alt=\"\(escapeHTML(alt))\">\n"
         case .horizontalRule:
             return "<hr>\n"
         case .blockquote(let text):
-            return "<blockquote>\(formatInlineHTML(text))</blockquote>\n"
+            return "<blockquote>\(formatInlineHTML(rendering, text))</blockquote>\n"
         case .alert(let kind, let text):
             // Class names follow GitHub's own markup so exported HTML picks up any GitHub-
             // compatible stylesheet; the title text keeps it readable with no styles at all.
-            let body = Self.alertParagraphs(text).map { "<p>\(formatInlineHTML($0))</p>" }.joined()
+            let body = Self.alertParagraphs(text).map { "<p>\(formatInlineHTML(rendering, $0))</p>" }.joined()
             return "<div class=\"markdown-alert markdown-alert-\(kind.rawValue)\"><p class=\"markdown-alert-title\">\(kind.title)</p>\(body)</div>\n"
         case .htmlBlock(let html):
             // Raw HTML blocks are user-controlled. Export them as visible text rather than
@@ -1059,6 +1081,10 @@ nonisolated final class MarkdownParser: Sendable {
 
     /// Format inline markdown (bold, italic, code, links) to HTML
     func formatInlineHTML(_ text: String) -> String {
+        formatInlineHTML(.standard, text)
+    }
+
+    func formatInlineHTML(_ rendering: HTMLRendering, _ text: String) -> String {
         InlineMarkdown.tokenize(text).map { token in
             switch token {
             case .text(let value):
@@ -1068,21 +1094,22 @@ nonisolated final class MarkdownParser: Sendable {
             case .code(let value):
                 return "<code>\(escapeHTML(value))</code>"
             case .math(let value):
+                if let math = rendering.math { return math(value, false) }
                 return "$\(escapeHTML(value))$"
             case .strong(let value):
-                return "<strong>\(formatInlineHTML(value))</strong>"
+                return "<strong>\(formatInlineHTML(rendering, value))</strong>"
             case .emphasis(let value):
-                return "<em>\(formatInlineHTML(value))</em>"
+                return "<em>\(formatInlineHTML(rendering, value))</em>"
             case .strikethrough(let value):
-                return "<del>\(formatInlineHTML(value))</del>"
+                return "<del>\(formatInlineHTML(rendering, value))</del>"
             case .highlight(let value):
-                return "<mark>\(formatInlineHTML(value))</mark>"
+                return "<mark>\(formatInlineHTML(rendering, value))</mark>"
             case .image(let alt, let source):
-                let safeSource = Self.sanitizeURLScheme(source)
+                guard let safeSource = rendering.imageSource(Self.sanitizeURLScheme(source)) else { return "" }
                 return "<img src=\"\(Self.escapeHTMLAttribute(safeSource))\" alt=\"\(Self.escapeHTMLAttribute(alt))\">"
             case .link(let label, let destination):
                 let safeDestination = Self.sanitizeURLScheme(destination)
-                return "<a href=\"\(Self.escapeHTMLAttribute(safeDestination))\">\(formatInlineHTML(label))</a>"
+                return "<a href=\"\(Self.escapeHTMLAttribute(safeDestination))\">\(formatInlineHTML(rendering, label))</a>"
             }
         }.joined()
     }

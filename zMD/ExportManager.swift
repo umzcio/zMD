@@ -44,143 +44,77 @@ class ExportManager {
         return "\(stem).\(newExtension)"
     }
 
-    /// Strip `$..$` and `$$..$$` math from the SOURCE MARKDOWN before HTML conversion, replacing
-    /// each with a safe placeholder. Returns the modified markdown + an ordered list of math
-    /// expressions. Pair with `substituteMathPlaceholdersInHTML` after toHTML to swap the
-    /// placeholders for rendered `<img>` tags.
+    /// One math expression as the parser found it: an inline `.math` token or a display block.
+    nonisolated struct MathKey: Hashable, Sendable {
+        let latex: String
+        let display: Bool
+    }
+
+    /// The HTML that PDF, RTF and HTML export start from.
     ///
-    /// Why not work on the HTML directly: the inline-formatting pass in `MarkdownParser.toHTML`
-    /// (bold/italic/strike) operates on every `*`/`_`/`~` it sees, including those INSIDE math
-    /// spans. A math span like `$*p < .05. **p < .01. ***p < .001.$` ends up with `<em>` and
-    /// `<strong>` tags woven through the LaTeX, which KaTeX then can't parse. Pre-extracting
-    /// at the markdown layer keeps the LaTeX pristine.
-    nonisolated struct MathExtraction: Sendable {
-        let modified: String
-        let math: [(latex: String, display: Bool)]
-        let placeholderPrefix: String
-
-        func placeholder(at index: Int) -> String {
-            "\(placeholderPrefix)\(index)ZMDEND"
+    /// Everything that depends on the destination is decided while `MarkdownParser` generates
+    /// the HTML, never by rewriting text afterwards. Math is whatever the parser recognizes (the
+    /// preview's rule) and becomes a PNG `<img>`, or escaped LaTeX if it does not render. For
+    /// `NSAttributedString`'s importer (`forAttributedString`), scripts and stylesheets are left
+    /// out, remote images are dropped (the importer fetches synchronously), and local images go
+    /// through `MarkdownParser.resolveLocalImage`, the preview's rule, so an export can never
+    /// embed a file the preview did not show.
+    ///
+    /// This replaced a markdown pre-pass that cut math out with a multi-line regex and several
+    /// regex passes over the finished HTML. Those passes could not tell markup from text: they
+    /// deleted an email's html-to-end marker, ended a math `<script>` early, and corrupted
+    /// attributes into live markup (Claude Security findings, 2026-12).
+    ///
+    /// `mathImages` stands in for rendering (tests); missing entries fall back to escaped LaTeX.
+    nonisolated func exportHTML(_ markdown: String, includeStyles: Bool, forAttributedString: Bool, baseURL: URL?,
+                                mathImages: [MathKey: String]? = nil) -> String {
+        let images = mathImages ?? renderMathImages(collectMath(markdown))
+        var rendering = MarkdownParser.HTMLRendering()
+        rendering.math = { latex, display in
+            images[MathKey(latex: latex, display: display)] ?? self.parser.escapeHTML(latex)
         }
-    }
-
-    nonisolated func extractMathFromMarkdown(_ markdown: String) -> MathExtraction {
-        var math: [(latex: String, display: Bool)] = []
-        let placeholderPrefix = Self.mathPlaceholderPrefix(avoiding: markdown)
-
-        // Display math first ($$..$$, may span newlines)
-        var modified = markdown
-        var protectedRanges = protectedMarkdownRanges(in: modified)
-        if let displayRegex = try? NSRegularExpression(pattern: #"\$\$([\s\S]+?)\$\$"#) {
-            let ns = modified as NSString
-            let matches = displayRegex.matches(in: modified, range: NSRange(location: 0, length: ns.length)).reversed()
-            let mutable = NSMutableString(string: modified)
-            for m in matches {
-                if rangeIntersects(m.range, protectedRanges) { continue }
-                let latex = ns.substring(with: m.range(at: 1))
-                let placeholder = "\(placeholderPrefix)\(math.count)ZMDEND"
-                math.append((latex, true))
-                mutable.replaceCharacters(in: m.range, with: placeholder)
-            }
-            modified = mutable as String
+        if forAttributedString {
+            rendering.omitScripts = true
+            rendering.imageSource = { Self.attributedStringImageSource($0, baseURL: baseURL) }
         }
-        // Inline math — shared canonical pattern (C7).
-        protectedRanges = protectedMarkdownRanges(in: modified)
-        if let inlineRegex = try? NSRegularExpression(pattern: MarkdownParser.inlineMathPattern) {
-            let ns = modified as NSString
-            let matches = inlineRegex.matches(in: modified, range: NSRange(location: 0, length: ns.length)).reversed()
-            let mutable = NSMutableString(string: modified)
-            for m in matches {
-                if rangeIntersects(m.range, protectedRanges) { continue }
-                let latex = ns.substring(with: m.range(at: 1))
-                let placeholder = "\(placeholderPrefix)\(math.count)ZMDEND"
-                math.append((latex, false))
-                mutable.replaceCharacters(in: m.range, with: placeholder)
-            }
-            modified = mutable as String
+        return parser.toHTML(markdown, includeStyles: includeStyles, rendering: rendering)
+    }
+
+    /// Every distinct math expression in `markdown`, in document order, found by the parser
+    /// itself so it can never disagree with what `exportHTML` replaces.
+    nonisolated func collectMath(_ markdown: String) -> [MathKey] {
+        var found: [MathKey] = []
+        var seen = Set<MathKey>()
+        var rendering = MarkdownParser.HTMLRendering()
+        rendering.math = { latex, display in
+            let key = MathKey(latex: latex, display: display)
+            if seen.insert(key).inserted { found.append(key) }
+            return ""
         }
-        return MathExtraction(modified: modified, math: math, placeholderPrefix: placeholderPrefix)
+        _ = parser.toHTMLBody(markdown, rendering: rendering)
+        return found
     }
 
-    private nonisolated static func mathPlaceholderPrefix(avoiding source: String) -> String {
-        var prefix: String
-        repeat {
-            let token = UUID().uuidString.replacingOccurrences(of: "-", with: "", options: .literal)
-            prefix = "ZMDMATHPH_\(token)_"
-        } while source.contains(prefix)
-        return prefix
+    /// For the attributed-string importer: `data:` images stay, remote images are dropped (the
+    /// importer would fetch them synchronously on the main thread), and anything else must be a
+    /// file `MarkdownParser.resolveLocalImage` accepts. Without the absolute URL,
+    /// `<img src="images/foo.png">` resolved against the process working directory (M15).
+    nonisolated static func attributedStringImageSource(_ source: String, baseURL: URL?) -> String? {
+        let lower = source.lowercased()
+        if lower.hasPrefix("data:") { return source }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return nil }
+        return MarkdownParser.resolveLocalImage(source, documentURL: baseURL)?.absoluteString
     }
 
-    private nonisolated func protectedMarkdownRanges(in markdown: String) -> [NSRange] {
-        let ns = markdown as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-        var ranges: [NSRange] = []
-        var inFence = false
-        var fenceStart = 0
-        var fenceMarker = ""
+    /// Render each expression to a PNG `<img>` tag. Forces light-theme glyphs so they stay
+    /// readable on the white PDF/RTF page. Expressions that fail to render are absent.
+    private nonisolated func renderMathImages(_ math: [MathKey]) -> [MathKey: String] {
+        guard !math.isEmpty else { return [:] }
 
-        ns.enumerateSubstrings(in: fullRange, options: [.byLines, .substringNotRequired]) { _, lineRange, enclosingRange, _ in
-            let line = ns.substring(with: lineRange)
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if !inFence {
-                if let marker = Self.openingFenceMarker(in: trimmed) {
-                    inFence = true
-                    fenceStart = enclosingRange.location
-                    fenceMarker = marker
-                }
-            } else if Self.isClosingFence(trimmed, for: fenceMarker) {
-                ranges.append(NSRange(location: fenceStart, length: NSMaxRange(enclosingRange) - fenceStart))
-                inFence = false
-                fenceMarker = ""
-            }
-        }
-
-        if inFence {
-            ranges.append(NSRange(location: fenceStart, length: ns.length - fenceStart))
-        }
-
-        let fencedRanges = ranges
-        // Link and image destinations too: math extracted from `[x]($…$)` put a placeholder in
-        // the href, and the placeholder's fallback text went back in after `sanitizeURLScheme`
-        // had already run (security finding, 2026-11).
-        for pattern in [#"``([^`]+(?:`[^`]+)*)``"#, #"`[^`\n]+`"#, #"\]\([^)\n]*\)"#] {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            for match in regex.matches(in: markdown, range: fullRange) where !rangeIntersects(match.range, fencedRanges) {
-                ranges.append(match.range)
-            }
-        }
-
-        return ranges
-    }
-
-    private nonisolated static func openingFenceMarker(in trimmedLine: String) -> String? {
-        guard let first = trimmedLine.first, first == "`" || first == "~" else { return nil }
-        let marker = String(trimmedLine.prefix { $0 == first })
-        return marker.count >= 3 ? marker : nil
-    }
-
-    private nonisolated static func isClosingFence(_ trimmedLine: String, for openingMarker: String) -> Bool {
-        guard let markerCharacter = openingMarker.first else { return false }
-        let closingMarker = String(trimmedLine.prefix { $0 == markerCharacter })
-        guard closingMarker.count >= openingMarker.count else { return false }
-        let remainder = trimmedLine.dropFirst(closingMarker.count)
-        return remainder.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
-    private nonisolated func rangeIntersects(_ range: NSRange, _ ranges: [NSRange]) -> Bool {
-        ranges.contains { NSIntersectionRange(range, $0).length > 0 }
-    }
-
-    /// Render each math expression to a base64 PNG `<img>` and substitute into the HTML where
-    /// the matching `ZMDMATHPHnZMDEND` placeholder appears. Forces light-theme glyphs so they
-    /// stay readable on the white PDF/RTF page.
-    private nonisolated func substituteMathPlaceholdersInHTML(_ html: String, extraction: MathExtraction) -> String {
-        guard !extraction.math.isEmpty else { return html }
-
-        let renderResults = MathRenderResults(count: extraction.math.count)
+        let renderResults = MathRenderResults(count: math.count)
         let group = DispatchGroup()
 
-        for (i, hit) in extraction.math.enumerated() {
+        for (i, hit) in math.enumerated() {
             group.enter()
             DispatchQueue.main.async {
                 WebRenderer.shared.renderMath(hit.latex, displayMode: hit.display, forceLightTheme: true) { image in
@@ -193,49 +127,21 @@ class ExportManager {
         _ = group.wait(timeout: .now() + 5)
         let renderedImagesSnapshot = renderResults.finish()
 
-        var result = html
-        for (i, hit) in extraction.math.enumerated() {
-            let placeholder = extraction.placeholder(at: i)
-            let replacement: String = {
-                guard let img = renderedImagesSnapshot[i] else { return parser.escapeHTML(hit.latex) }
-                let targetHeight: CGFloat = hit.display ? 22 : 14
-                let aspect = img.size.height > 0 ? img.size.width / img.size.height : 1
-                let targetWidth = targetHeight * aspect
-                guard let resized = resizeImage(img, to: NSSize(width: targetWidth, height: targetHeight)),
-                      let png = resized.tiffRepresentation
-                        .flatMap({ NSBitmapImageRep(data: $0) })
-                        .flatMap({ $0.representation(using: .png, properties: [:]) }) else {
-                    return parser.escapeHTML(hit.latex)
-                }
-                let b64 = png.base64EncodedString()
-                let style = hit.display ? "display:block; margin:0.4em auto;" : "vertical-align:middle;"
-                return "<img src=\"data:image/png;base64,\(b64)\" width=\"\(Int(targetWidth))\" height=\"\(Int(targetHeight))\" style=\"\(style)\" alt=\"\(parser.escapeHTML(hit.latex))\">"
-            }()
-            result = result.replacingOccurrences(of: placeholder, with: replacement, options: .literal)
+        var tags: [MathKey: String] = [:]
+        for (i, hit) in math.enumerated() {
+            guard let img = renderedImagesSnapshot[i] else { continue }
+            let targetHeight: CGFloat = hit.display ? 22 : 14
+            let aspect = img.size.height > 0 ? img.size.width / img.size.height : 1
+            let targetWidth = targetHeight * aspect
+            guard let resized = resizeImage(img, to: NSSize(width: targetWidth, height: targetHeight)),
+                  let png = resized.tiffRepresentation
+                    .flatMap({ NSBitmapImageRep(data: $0) })
+                    .flatMap({ $0.representation(using: .png, properties: [:]) }) else { continue }
+            let b64 = png.base64EncodedString()
+            let style = hit.display ? "display:block; margin:0.4em auto;" : "vertical-align:middle;"
+            tags[hit] = "<img src=\"data:image/png;base64,\(b64)\" width=\"\(Int(targetWidth))\" height=\"\(Int(targetHeight))\" style=\"\(style)\" alt=\"\(parser.escapeHTML(hit.latex))\">"
         }
-        return Self.resanitizeURLAttributes(result)
-    }
-
-    /// Every `href` / `src` value in generated export HTML, put through `sanitizeURLScheme`
-    /// again in its final form. Substitution passes that run after `toHTML` (math placeholders)
-    /// must not be able to leave an unchecked URL behind. Only attributes zMD itself generated
-    /// exist here — raw HTML blocks are exported escaped — so the quoted-value pattern is exact.
-    nonisolated static func resanitizeURLAttributes(_ html: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"\b(href|src)="([^"]*)""#, options: .caseInsensitive) else { return html }
-        let ns = html as NSString
-        let mutable = NSMutableString(string: html)
-        for match in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)).reversed() {
-            let raw = ns.substring(with: match.range(at: 2))
-            let value = raw.replacingOccurrences(of: "&quot;", with: "\"", options: .literal)
-                .replacingOccurrences(of: "&#39;", with: "'", options: .literal)
-                .replacingOccurrences(of: "&lt;", with: "<", options: .literal)
-                .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
-                .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
-            if value.contains("ZMDMATHPH_") || MarkdownParser.sanitizeURLScheme(value) != value.trimmingCharacters(in: .whitespaces) {
-                mutable.replaceCharacters(in: match.range(at: 2), with: "#")
-            }
-        }
-        return mutable as String
+        return tags
     }
 
     /// Render an NSImage at exactly `size` (in points), letting AppKit downsample.
@@ -251,73 +157,6 @@ class ExportManager {
         return newImage
     }
 
-    /// Strip CDN script/link tags and remote `<img src>` from HTML before handing it to
-    /// `NSAttributedString(html:)`. That initializer is a synchronous WebKit shim that fetches
-    /// network resources on the main thread; offline or with a slow CDN it hangs for seconds
-    /// per resource (H14). KaTeX/Mermaid scripts wouldn't run inside an attributed-string
-    /// rendering pass anyway, so dropping them is functionally a no-op for the rendered output.
-    private nonisolated func stripNetworkResourcesForAttributedString(_ html: String) -> String {
-        var result = html
-        // Strip <script>...</script> blocks (case-insensitive).
-        result = result.replacingOccurrences(
-            of: #"<script\b[^>]*>[\s\S]*?</script\s*>"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-        // Self-closing/void <script> and <link>.
-        result = result.replacingOccurrences(
-            of: #"<(script|link)\b[^>]*/?>"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-        // Drop <img> tags that point at http(s):// — they'd trigger a sync fetch.
-        result = result.replacingOccurrences(
-            of: #"<img\b[^>]*\bsrc\s*=\s*["']https?://[^"']*["'][^>]*/?>"#,
-            with: "",
-            options: [.regularExpression, .caseInsensitive]
-        )
-        return result
-    }
-
-    /// Rewrite every `<img>` for the attributed-string importer: `data:` and http(s) sources are
-    /// left alone (remote ones are stripped separately), local references become the absolute
-    /// file URL `MarkdownParser.resolveLocalImage` — the preview's own rule — picks, and any
-    /// other reference is removed so the importer cannot load a file the preview never showed.
-    /// Without the rewrite `<img src="images/foo.png">` resolved against the process working
-    /// directory (typically `/`) and silently failed in PDF (M15).
-    nonisolated func absolutizeImageSrcs(_ html: String, baseURL: URL?) -> String {
-        guard let tagRegex = try? NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: .caseInsensitive),
-              let srcRegex = try? NSRegularExpression(pattern: #"(\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive) else { return html }
-        let ns = html as NSString
-        let mutable = NSMutableString(string: html)
-        for tag in tagRegex.matches(in: html, range: NSRange(location: 0, length: ns.length)).reversed() {
-            let tagText = ns.substring(with: tag.range) as NSString
-            guard let src = srcRegex.firstMatch(in: tagText as String, range: NSRange(location: 0, length: tagText.length)) else {
-                mutable.replaceCharacters(in: tag.range, with: "")
-                continue
-            }
-            let valueRange = src.range(at: 2).location != NSNotFound ? src.range(at: 2) : src.range(at: 3)
-            let value = Self.unescapeHTMLAttribute(tagText.substring(with: valueRange))
-            let lower = value.lowercased()
-            if lower.hasPrefix("data:") || lower.hasPrefix("http://") || lower.hasPrefix("https://") { continue }
-            guard let fileURL = MarkdownParser.resolveLocalImage(value, documentURL: baseURL) else {
-                mutable.replaceCharacters(in: tag.range, with: "")
-                continue
-            }
-            let rewritten = (tagText as NSString).replacingCharacters(in: valueRange, with: parser.escapeHTML(fileURL.absoluteString))
-            mutable.replaceCharacters(in: tag.range, with: rewritten)
-        }
-        return mutable as String
-    }
-
-    private nonisolated static func unescapeHTMLAttribute(_ value: String) -> String {
-        value.replacingOccurrences(of: "&quot;", with: "\"", options: .literal)
-            .replacingOccurrences(of: "&#39;", with: "'", options: .literal)
-            .replacingOccurrences(of: "&lt;", with: "<", options: .literal)
-            .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
-            .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
-    }
-
     // MARK: - PDF Export
     func exportToPDF(content: String, fileName: String, baseURL: URL? = nil) {
         let savePanel = NSSavePanel()
@@ -328,17 +167,11 @@ class ExportManager {
         savePanel.begin { response in
             guard response == .OK, let url = savePanel.url else { return }
 
-            // Pre-render math on a background queue (preRenderMathInHTML dispatches WebRenderer
-            // calls back to main and waits via semaphore — would deadlock if we waited on main).
-            // Then hop back to main for the PDF/CGContext work.
+            // Build the HTML on a background queue: math rendering dispatches WebRenderer calls to
+            // main and waits for them, which would deadlock on main. Then hop back to main for
+            // the PDF/CGContext work.
             DispatchQueue.global(qos: .userInitiated).async {
-                // Extract math from MARKDOWN before HTML conversion so the inline-formatting
-                // pass doesn't weave <em>/<strong> into LaTeX containing `*` characters.
-                let extraction = self.extractMathFromMarkdown(content)
-                var html = self.parser.toHTML(extraction.modified, includeStyles: true)
-                html = self.absolutizeImageSrcs(html, baseURL: baseURL)
-                html = self.substituteMathPlaceholdersInHTML(html, extraction: extraction)
-                html = self.stripNetworkResourcesForAttributedString(html)
+                let html = self.exportHTML(content, includeStyles: true, forAttributedString: true, baseURL: baseURL)
 
                 DispatchQueue.main.async {
                 do {
@@ -481,9 +314,7 @@ class ExportManager {
             guard response == .OK, let url = savePanel.url else { return }
 
             DispatchQueue.global(qos: .userInitiated).async {
-                let extraction = self.extractMathFromMarkdown(content)
-                var html = self.parser.toHTML(extraction.modified, includeStyles: includeStyles)
-                html = self.substituteMathPlaceholdersInHTML(html, extraction: extraction)
+                let html = self.exportHTML(content, includeStyles: includeStyles, forAttributedString: false, baseURL: nil)
 
                 do {
                     try html.write(to: url, atomically: true, encoding: .utf8)
@@ -512,11 +343,7 @@ class ExportManager {
             // Pre-render math on a background queue so the semaphore wait doesn't deadlock
             // with WebRenderer dispatching back to main. Then RTF gen on main.
             DispatchQueue.global(qos: .userInitiated).async {
-                let extraction = self.extractMathFromMarkdown(content)
-                var html = self.parser.toHTML(extraction.modified, includeStyles: true)
-                html = self.absolutizeImageSrcs(html, baseURL: baseURL)
-                html = self.substituteMathPlaceholdersInHTML(html, extraction: extraction)
-                html = self.stripNetworkResourcesForAttributedString(html)
+                let html = self.exportHTML(content, includeStyles: true, forAttributedString: true, baseURL: baseURL)
 
                 DispatchQueue.main.async {
                     guard let data = html.data(using: .utf8) else {

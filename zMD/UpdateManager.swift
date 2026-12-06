@@ -474,7 +474,7 @@ class UpdateManager: ObservableObject {
     }
 
     // Not private: exercised directly from InlineMarkdownTests via `@testable import zMD`,
-    // matching the pattern used for ExportManager.safeDOCXHyperlinkURL / extractMathFromMarkdown.
+    // matching the pattern used for ExportManager.safeDOCXHyperlinkURL / exportHTML.
     func isNewerVersion(remote: String, current: String) -> Bool {
         Self.isNewerVersion(remote: remote, current: current)
     }

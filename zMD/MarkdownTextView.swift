@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// NSTextView-based markdown renderer with full text selection support
 struct MarkdownTextView: NSViewRepresentable {
@@ -819,27 +820,34 @@ struct MarkdownTextView: NSViewRepresentable {
             let startPos = result.length
 
             // Elements whose appearance depends on an out-of-band async resource (remote images,
-            // Mermaid/LaTeX diagrams rendered by WebRenderer, HTML blocks converted via WebKit) must
+            // Mermaid/LaTeX diagrams rendered by WebRenderer) must
             // NOT be cached by content id: their first render inserts a "[Image: alt]" / "[Rendering…]"
             // placeholder, and caching that placeholder freezes the wrong visual even after the
             // diagramDidRender notification clears `elementCache`.
+            // HTML blocks are cached: sanitized, they load nothing, and re-importing every block on
+            // each keystroke or render tick repeated the importer's cost (security finding,
+            // 2026-12). Their local images depend on the document's folder, so that is in the key.
             let skipCache: Bool
+            var cacheKey = element.id
             switch element {
-            case .image, .mermaidBlock, .displayMath, .htmlBlock:
+            case .image, .mermaidBlock, .displayMath:
                 skipCache = true
+            case .htmlBlock:
+                skipCache = false
+                cacheKey += "|" + (baseURL?.deletingLastPathComponent().path ?? "")
             default:
                 skipCache = false
             }
-            if !skipCache { liveKeys.insert(element.id) }
+            if !skipCache { liveKeys.insert(cacheKey) }
 
-            if !skipCache, cacheValid, let cached = coordinator.elementCache[element.id] {
+            if !skipCache, cacheValid, let cached = coordinator.elementCache[cacheKey] {
                 result.append(cached)
             } else {
                 renderElement(element, to: result)
                 let endPos = result.length
                 if !skipCache, endPos > startPos {
                     let fragment = result.attributedSubstring(from: NSRange(location: startPos, length: endPos - startPos))
-                    coordinator.elementCache[element.id] = fragment
+                    coordinator.elementCache[cacheKey] = fragment
                 }
             }
 
@@ -1262,6 +1270,17 @@ struct MarkdownTextView: NSViewRepresentable {
         let boldFont = NSFont.systemFont(ofSize: 13 * zoomLevel, weight: .semibold)
         let columnCount = rows.map { $0.count }.max() ?? 1
 
+        guard PreviewTableLimits.fitsGrid(rows) else {
+            // Too big to pad into a grid: one plain line per row, proportional to the source.
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.textColor]
+            for (rowIndex, row) in rows.enumerated() {
+                let line = formatInlineMarkdown(row.joined(separator: " | "), attributes: rowIndex == 0 ? attrs.merging([.font: boldFont]) { $1 } : attrs)
+                result.append(line)
+                result.append(NSAttributedString(string: "\n", attributes: attrs))
+            }
+            return
+        }
+
         let table = NSTextTable()
         table.numberOfColumns = columnCount
         table.setContentWidth(100, type: .percentageValueType)
@@ -1437,7 +1456,7 @@ struct MarkdownTextView: NSViewRepresentable {
                     }
 
                     Coordinator.remoteImageFailures.remove(cacheKey)
-                    Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString)
+                    Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1465,7 +1484,7 @@ struct MarkdownTextView: NSViewRepresentable {
         let resolvedURL = MarkdownParser.resolveLocalImage(path, documentURL: baseURL)
 
         if let url = resolvedURL, let image = NSImage(contentsOf: url) {
-            Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString)
+            Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
             return image
         }
 
@@ -1513,7 +1532,7 @@ struct MarkdownTextView: NSViewRepresentable {
             Task { @MainActor in
                 WebRenderer.shared.renderMermaid(code) { image in
                     guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString)
+                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1545,7 +1564,7 @@ struct MarkdownTextView: NSViewRepresentable {
             Task { @MainActor in
                 WebRenderer.shared.renderMath(latex, displayMode: true) { image in
                     guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString)
+                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
                     NotificationCenter.default.post(name: .diagramRendered, object: docId)
                 }
             }
@@ -1561,27 +1580,10 @@ struct MarkdownTextView: NSViewRepresentable {
         let linkColor = isDark ? "#6cb4ee" : "#0066cc"
         let fontSize = 16 * zoomLevel
 
-        // Resolve relative image src paths to absolute file paths
-        let baseDir = baseURL?.deletingLastPathComponent()
-        var resolvedHTML = html
-        if let baseDir = baseDir {
-            let imgPattern = #"(<img\s[^>]*src\s*=\s*")([^"]+)("[^>]*>)"#
-            if let regex = try? NSRegularExpression(pattern: imgPattern, options: .caseInsensitive) {
-                let nsHTML = resolvedHTML as NSString
-                let matches = regex.matches(in: resolvedHTML, range: NSRange(location: 0, length: nsHTML.length)).reversed()
-                for match in matches {
-                    guard match.numberOfRanges >= 4 else { continue }
-                    let srcRange = match.range(at: 2)
-                    let src = nsHTML.substring(with: srcRange)
-                    // Skip URLs that are already absolute
-                    if src.hasPrefix("http://") || src.hasPrefix("https://") || src.hasPrefix("file://") { continue }
-                    let resolved = baseDir.appendingPathComponent(src)
-                    if FileManager.default.fileExists(atPath: resolved.path) {
-                        resolvedHTML = (resolvedHTML as NSString).replacingCharacters(in: srcRange, with: resolved.absoluteString)
-                    }
-                }
-            }
-        }
+        // Email bodies are already `EmailHTMLSanitizer` output and go to the importer exactly as
+        // the sanitizer wrote them; any rewrite after it could change the tag structure it
+        // guarantees. Markdown raw HTML is sanitized here (see `PreviewHTMLBlock`).
+        let resolvedHTML = allowsRemoteContent ? PreviewHTMLBlock.prepare(html, documentURL: baseURL) : html
 
         // Wrap HTML with styling that matches the app theme
         let styledHTML = """
@@ -1608,7 +1610,8 @@ struct MarkdownTextView: NSViewRepresentable {
                 options: [
                     .documentType: NSAttributedString.DocumentType.html,
                     .characterEncoding: String.Encoding.utf8.rawValue,
-                    .baseURL: baseDir ?? URL(fileURLWithPath: "/")
+                    // Nothing in the sanitized HTML loads; this bounds the import regardless.
+                    .timeout: 2
                 ],
                 documentAttributes: nil
               ) else {
@@ -1644,6 +1647,14 @@ struct MarkdownTextView: NSViewRepresentable {
     /// `` `*foo*` `` renders with literal asterisks instead of treating them as italic markers.
     /// Cleared at the end of formatInlineMarkdown so it never leaks to the storage.
     private static let codeSpanSentinel = NSAttributedString.Key("zMD.codeSpanSentinel")
+    /// Marks the text of one `.math` token until `applyInlineMath` replaces it.
+    private static let mathSpanSentinel = NSAttributedString.Key("zMD.mathSpanSentinel")
+
+    /// One object per token, so two math spans never merge into one attribute run.
+    private final class InlineMathSpan: NSObject {
+        let latex: String
+        init(latex: String) { self.latex = latex }
+    }
 
     private func formatInlineMarkdown(_ text: String, attributes: [NSAttributedString.Key: Any], stripCodeSpanSentinel: Bool = true) -> NSAttributedString {
         let result = NSMutableAttributedString()
@@ -1662,6 +1673,7 @@ struct MarkdownTextView: NSViewRepresentable {
                 tokenAttributes[.backgroundColor] = NSColor.separatorColor.withAlphaComponent(0.15)
                 result.append(NSAttributedString(string: text, attributes: tokenAttributes))
             case .math(let text):
+                tokenAttributes[Self.mathSpanSentinel] = InlineMathSpan(latex: text)
                 result.append(NSAttributedString(string: "$\(text)$", attributes: tokenAttributes))
             case .strong(let text):
                 tokenAttributes[.font] = baseFont.withWeight(.bold)
@@ -1703,9 +1715,9 @@ struct MarkdownTextView: NSViewRepresentable {
             }
         }
 
-        // Inline math $...$ — moved up to run BEFORE bold/italic/strike (M3) so a math span like
-        // `$a^{**}$` doesn't get its `**` consumed by the bold pass.
-        applyInlineMathPattern(to: result)
+        // Inline math is exactly what the tokenizer returned as `.math`, so escaped dollars
+        // (`\$a\$`, as an email Subject is escaped) stay text.
+        applyInlineMath(to: result)
 
         // Strip the sentinel before returning so it doesn't ride along into NSTextStorage.
         if stripCodeSpanSentinel {
@@ -1716,55 +1728,21 @@ struct MarkdownTextView: NSViewRepresentable {
         return result
     }
 
-    private static var regexCache: [String: NSRegularExpression] = [:]
-
-    private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
-        if let cached = regexCache[pattern] { return cached }
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        regexCache[pattern] = regex
-        return regex
-    }
-
-    private func rangeIntersectsCodeSpan(_ range: NSRange, in attributed: NSAttributedString) -> Bool {
-        guard range.location + range.length <= attributed.length else { return false }
-        var found = false
-        attributed.enumerateAttribute(Self.codeSpanSentinel, in: range, options: []) { value, _, stop in
-            if value != nil {
-                found = true
-                stop.pointee = true
-            }
+    private func applyInlineMath(to result: NSMutableAttributedString) {
+        var spans: [(range: NSRange, latex: String)] = []
+        result.enumerateAttribute(Self.mathSpanSentinel, in: NSRange(location: 0, length: result.length)) { value, range, _ in
+            if let span = value as? InlineMathSpan { spans.append((range, span.latex)) }
         }
-        return found
-    }
 
-    private func applyInlineMathPattern(to result: NSMutableAttributedString) {
-        // Pandoc-style inline-math rule:
-        //   - opening `$` not preceded by `$` (so `$$` is display math)
-        //   - opening `$` not followed by `$`, space, OR digit (so `$1`, `$10.50` are money,
-        //     not math openers — without this, paragraphs containing `…thanks ($1) for …
-        //     thanks ($10) for …` matched the entire span between the two `$` as math)
-        //   - closing `$` not preceded by space, not followed by `$` or digit
-        //   - content capped at 200 chars to bound runaway lazy matches
-        let pattern = MarkdownParser.inlineMathPattern  // C7: shared canonical pattern
-        guard let regex = Self.cachedRegex(pattern) else { return }
-        let string = result.string as NSString
-
-        let matches = regex.matches(in: result.string, range: NSRange(location: 0, length: string.length)).reversed()
-
-        for match in matches {
-            guard match.numberOfRanges >= 2 else { continue }
-            let fullRange = match.range(at: 0)
-            if rangeIntersectsCodeSpan(fullRange, in: result) { continue }
-
-            let contentRange = match.range(at: 1)
-            let latex = string.substring(with: contentRange)
+        for (fullRange, latex) in spans.reversed() {
             let cacheKey = "math-inline-" + latex
 
             // Preserve the existing attributes (especially .paragraphStyle, which carries the
             // table-cell textBlocks attribute). NSAttributedString(attachment:) and a fresh
             // dictionary both strip the paragraph style; without it, table cells containing math
             // lose their textBlock binding and render as full-width rows outside the table.
-            let existing = result.attributes(at: fullRange.location, effectiveRange: nil)
+            var existing = result.attributes(at: fullRange.location, effectiveRange: nil)
+            existing[Self.mathSpanSentinel] = nil
 
             if let cached = Coordinator.diagramCache.object(forKey: cacheKey as NSString) {
                 // Replace with image attachment, sized to match the surrounding line height.
@@ -1797,7 +1775,7 @@ struct MarkdownTextView: NSViewRepresentable {
                 Task { @MainActor in
                     WebRenderer.shared.renderMath(latex, displayMode: false) { image in
                         guard let image = image else { return }
-                        Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString)
+                        Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: PreviewImageCost.bytes(image))
                         NotificationCenter.default.post(name: .diagramRendered, object: docId)
                     }
                 }
@@ -2307,5 +2285,108 @@ nonisolated enum PreviewLinkPolicy {
     static func defaultFileExists(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+}
+
+// MARK: - Raw HTML blocks
+
+/// The HTML the preview hands AppKit's importer for a markdown raw-HTML block.
+///
+/// The importer runs synchronously on the main thread and fetches whatever the markup names:
+/// remote images and stylesheets, `file:` URLs, devices, directories. So a markdown HTML block
+/// goes through `EmailHTMLSanitizer`, the email allowlist, which leaves no reference to load.
+/// Local images survive only where `MarkdownParser.resolveLocalImage` (the preview's and the
+/// exports' rule) accepts them: those are read here and passed in as inline parts, so the
+/// sanitizer embeds them as `data:` images. Remote images in raw HTML are not shown.
+///
+/// The `<img>` sources are rewritten on tokens from `HTMLTokenizer`, never with a regex over
+/// the text: the old regex backtracked for seconds on a block with no `>` and could cut
+/// across a tag (Claude Security findings, 2026-12). Email bodies do not come through here:
+/// they are already sanitizer output and reach the importer unchanged.
+nonisolated enum PreviewHTMLBlock {
+    static func prepare(_ html: String, documentURL: URL?,
+                        imageBudget: Int = EmailHTMLSanitizer.defaultInlineImageBudget) -> String {
+        var rebuilt = ""
+        rebuilt.reserveCapacity(html.utf8.count)
+        var parts: [String: EmailMessage.Attachment] = [:]
+        var cidForSource: [String: String] = [:]
+        var budget = imageBudget
+
+        func localImageCID(_ source: String) -> String? {
+            if let cid = cidForSource[source] { return cid }
+            guard let file = MarkdownParser.resolveLocalImage(source, documentURL: documentURL),
+                  let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType,
+                  EmailHTMLSanitizer.rasterImageType(mime) != nil,
+                  let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                  (size + 2) / 3 * 4 <= budget,
+                  let data = try? Data(contentsOf: file) else { return nil }
+            budget -= (data.count + 2) / 3 * 4
+            let cid = "zmd-local-\(parts.count)"
+            parts[cid] = EmailMessage.Attachment(filename: file.lastPathComponent, mimeType: mime, data: data,
+                                                 contentId: cid, isInline: true)
+            cidForSource[source] = cid
+            return cid
+        }
+
+        var tokenizer = HTMLTokenizer(html)
+        while let token = tokenizer.next() {
+            switch token {
+            case .text(let text):
+                rebuilt += text
+            case .endTag(let name):
+                rebuilt += "</\(name)>"
+            case .rawText(let name, let content):
+                rebuilt += "<\(name)>\(content)</\(name)>"
+            case .startTag(let name, var attributes, let selfClosing):
+                if name == "img", let index = attributes.firstIndex(where: { $0.name == "src" }) {
+                    let source = attributes[index].value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    attributes[index].value = localImageCID(source).map { "cid:\($0)" } ?? source
+                }
+                rebuilt += "<\(name)"
+                for attribute in attributes {
+                    rebuilt += " \(attribute.name)=\"\(escapeAttribute(attribute.value))\""
+                }
+                rebuilt += selfClosing ? "/>" : ">"
+            }
+        }
+        return EmailHTMLSanitizer.sanitize(rebuilt, inlineParts: parts, inlineImageBudget: imageBudget).html
+    }
+
+    private static func escapeAttribute(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;", options: .literal)
+            .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
+            .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
+            .replacingOccurrences(of: ">", with: "&gt;", options: .literal)
+    }
+}
+
+// MARK: - Table limits
+
+/// The preview pads every table row to the widest row and builds an `NSTextTableBlock` per
+/// position, so a few KB of markdown (one row of thousands of cells, then thousands of short
+/// rows) asked for 10^7+ cells on the main thread (security finding, 2026-12). Tables past
+/// these limits render as plain rows instead.
+nonisolated enum PreviewTableLimits {
+    static let maxColumns = 64
+    static let maxCells = 20_000
+
+    static func fitsGrid(_ rows: [[String]]) -> Bool {
+        let columns = rows.map(\.count).max() ?? 0
+        return columns <= maxColumns && rows.count * columns <= maxCells
+    }
+}
+
+// MARK: - Image cache cost
+
+/// The cost an image is stored with in the preview's caches: its decoded bitmap size. Stored
+/// without a cost, `totalCostLimit` never evicted anything, so a document could pin up to
+/// `diagramCountLimit` images of any size (security finding, 2026-12).
+nonisolated enum PreviewImageCost {
+    static func bytes(_ image: NSImage) -> Int {
+        let pixels = image.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
+        if pixels > 0 { return pixels * 4 }
+        // No bitmap yet (vector or lazily decoded): assume a 2x backing store.
+        let points = Double(image.size.width) * Double(image.size.height)
+        return Int(min(points * 16, Double(Int.max / 2)))
     }
 }

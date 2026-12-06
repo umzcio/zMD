@@ -22,6 +22,9 @@ nonisolated enum InlineMarkdown {
         // a `]` or `)` that is not there (quadratic on crafted input; security finding, 2026-11).
         var closeBracket = ForwardFinder(target: "]")
         var closeParen = ForwardFinder(target: ")")
+        // Same idea for `**`, `~~`, `==`, … closers: one failed search per delimiter, not one per
+        // opener (a paragraph of `\==` units was quadratic; security finding, 2026-12).
+        var delimiters = DelimiterMemo()
 
         func flushText() {
             guard !buffer.isEmpty else { return }
@@ -46,7 +49,7 @@ nonisolated enum InlineMarkdown {
                 continue
             }
 
-            if let token = codeToken(in: text, at: index) {
+            if let token = codeToken(in: text, at: index, memo: &delimiters) {
                 flushText()
                 tokens.append(.code(token.content))
                 index = token.end
@@ -74,28 +77,28 @@ nonisolated enum InlineMarkdown {
                 continue
             }
 
-            if let token = delimitedToken(in: text, at: index, delimiter: "**") {
+            if let token = delimitedToken(in: text, at: index, delimiter: "**", memo: &delimiters) {
                 flushText()
                 tokens.append(.strong(token.content))
                 index = token.end
                 continue
             }
 
-            if let token = delimitedToken(in: text, at: index, delimiter: "~~") {
+            if let token = delimitedToken(in: text, at: index, delimiter: "~~", memo: &delimiters) {
                 flushText()
                 tokens.append(.strikethrough(token.content))
                 index = token.end
                 continue
             }
 
-            if let token = delimitedToken(in: text, at: index, delimiter: "*") {
+            if let token = delimitedToken(in: text, at: index, delimiter: "*", memo: &delimiters) {
                 flushText()
                 tokens.append(.emphasis(token.content))
                 index = token.end
                 continue
             }
 
-            if let token = delimitedToken(in: text, at: index, delimiter: "==") {
+            if let token = delimitedToken(in: text, at: index, delimiter: "==", memo: &delimiters) {
                 flushText()
                 tokens.append(.highlight(token.content))
                 index = token.end
@@ -110,8 +113,11 @@ nonisolated enum InlineMarkdown {
         return tokens
     }
 
+    /// `$` and `=` are delimiters here too (math, `==highlight==`): without them `\$` and `\==`
+    /// opened spans that could never close, which made a quadratic input, and an email Subject
+    /// escaped to `\$\$` rendered as math (security finding, 2026-12).
     private static func isEscapable(_ character: Character) -> Bool {
-        #"\\`*_{}[]()#+-.!|~"#.contains(character)
+        #"\\`*_{}[]()#+-.!|~$="#.contains(character)
     }
 
     /// Only a short window is examined: running the regex over `text[index...]` at every
@@ -143,11 +149,27 @@ nonisolated enum InlineMarkdown {
         }
     }
 
-    private static func codeToken(in text: String, at index: String.Index) -> (content: String, end: String.Index)? {
-        if let token = delimitedToken(in: text, at: index, delimiter: "``") {
+    /// Per delimiter, the earliest content start from which a closer search already ran to the
+    /// end of the text without finding one. A later opener starts at or after that point and
+    /// would only rescan the same tail, so its search is answered without scanning.
+    struct DelimiterMemo {
+        private var failedFrom: [String: String.Index] = [:]
+
+        func knownToFail(_ delimiter: String, from start: String.Index) -> Bool {
+            guard let failed = failedFrom[delimiter] else { return false }
+            return start >= failed
+        }
+
+        mutating func recordFailure(_ delimiter: String, from start: String.Index) {
+            if failedFrom[delimiter] == nil { failedFrom[delimiter] = start }
+        }
+    }
+
+    private static func codeToken(in text: String, at index: String.Index, memo: inout DelimiterMemo) -> (content: String, end: String.Index)? {
+        if let token = delimitedToken(in: text, at: index, delimiter: "``", memo: &memo) {
             return token
         }
-        return delimitedToken(in: text, at: index, delimiter: "`")
+        return delimitedToken(in: text, at: index, delimiter: "`", memo: &memo)
     }
 
     private static func mathToken(in text: String, at index: String.Index) -> (content: String, end: String.Index)? {
@@ -187,10 +209,12 @@ nonisolated enum InlineMarkdown {
         return nil
     }
 
-    private static func delimitedToken(in text: String, at index: String.Index, delimiter: String) -> (content: String, end: String.Index)? {
+    private static func delimitedToken(in text: String, at index: String.Index, delimiter: String,
+                                       memo: inout DelimiterMemo) -> (content: String, end: String.Index)? {
         guard text[index...].hasPrefix(delimiter),
               let contentStart = text.index(index, offsetBy: delimiter.count, limitedBy: text.endIndex),
-              contentStart < text.endIndex else {
+              contentStart < text.endIndex,
+              !memo.knownToFail(delimiter, from: contentStart) else {
             return nil
         }
 
@@ -214,6 +238,7 @@ nonisolated enum InlineMarkdown {
             return (content, closeRange.upperBound)
         }
 
+        memo.recordFailure(delimiter, from: contentStart)
         return nil
     }
 

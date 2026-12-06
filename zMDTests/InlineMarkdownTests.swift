@@ -131,13 +131,9 @@ nonisolated final class InlineMarkdownTests: XCTestCase {
     }
 
     @MainActor
-    func testMathExtractionDoesNotReuseUserAuthoredPlaceholderText() {
-        let extraction = ExportManager.shared.extractMathFromMarkdown("literal ZMDMATHPH0ZMDEND and $x + y$")
-
-        XCTAssertTrue(extraction.modified.contains("literal ZMDMATHPH0ZMDEND"))
-        XCTAssertEqual(extraction.math.count, 1)
-        XCTAssertNotEqual(extraction.placeholder(at: 0), "ZMDMATHPH0ZMDEND")
-        XCTAssertTrue(extraction.modified.contains(extraction.placeholder(at: 0)))
+    func testExportFindsMathWithTheParsersRule() {
+        let math = ExportManager.shared.collectMath("literal ZMDMATHPH0ZMDEND and $x + y$\n\n$$\na^2\n$$\n\n`$not math$`")
+        XCTAssertEqual(math, [.init(latex: "x + y", display: false), .init(latex: "a^2", display: true)])
     }
 
     @MainActor
@@ -1509,12 +1505,14 @@ nonisolated final class SecurityFindingTests: XCTestCase {
         XCTAssertNil(MarkdownParser.resolveLocalImage("my pics", documentURL: doc), "directories are not images")
         XCTAssertNil(MarkdownParser.resolveLocalImage("/dev/zero", documentURL: doc), "devices are not images")
 
-        let html = "<p><img src=\"\(image.absoluteString)\" alt=\"f\"><img src=\"my%20pics/a.png\"><img src=\"/dev/zero\"><img src=\"data:image/png;base64,AA\"></p>"
-        let out = ExportManager.shared.absolutizeImageSrcs(html, baseURL: doc)
+        let markdown = "![f](\(image.absoluteString)) ![](my%20pics/a.png) ![](/dev/zero) ![](data:image/png;base64,AA) ![r](https://example.com/r.png)"
+        let out = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: true, baseURL: doc, mathImages: [:])
         XCTAssertFalse(out.contains("alt=\"f\""), "file:// image removed: \(out)")
         XCTAssertFalse(out.contains("/dev/zero"), out)
+        XCTAssertFalse(out.contains("example.com"), "remote images are not fetched by the importer: \(out)")
         XCTAssertTrue(out.contains("src=\"\(image.standardizedFileURL.absoluteString)\""), out)
         XCTAssertTrue(out.contains("data:image/png;base64,AA"), out)
+        XCTAssertFalse(out.contains("<script"), out)
     }
 }
 
@@ -1538,17 +1536,13 @@ nonisolated final class SecurityFindingRescanTests: XCTestCase {
 
     @MainActor
     func testMathInsideLinkDestinationsIsNotExtracted() {
-        let extraction = ExportManager.shared.extractMathFromMarkdown("[click]($javascript:alert(1)$) and ![i]($$data:text/html,x$$) and $x^2$")
-        XCTAssertEqual(extraction.math.map(\.latex), ["x^2"])
-        XCTAssertTrue(extraction.modified.contains("($javascript:alert(1)$)"))
-        let html = MarkdownParser.shared.toHTML(extraction.modified, includeStyles: false)
-        XCTAssertTrue(html.contains("href=\"#\""), html)
-    }
-
-    func testExportURLAttributesAreResanitizedAfterSubstitution() {
-        let html = #"<a href="javascript:alert(1)">a</a><a href="ZMDMATHPH_ABC_0ZMDEND">b</a><img src="data:image/png;base64,AA"><a href="https://ok.example/?a=1&amp;b=2">c</a><img src="file:///tmp/x.png">"#
-        XCTAssertEqual(ExportManager.resanitizeURLAttributes(html),
-                       ##"<a href="#">a</a><a href="#">b</a><img src="data:image/png;base64,AA"><a href="https://ok.example/?a=1&amp;b=2">c</a><img src="file:///tmp/x.png">"##)
+        let markdown = "[click]($javascript:alert(1)$) and ![i]($$data:text/html,x$$) and $x^2$"
+        XCTAssertEqual(ExportManager.shared.collectMath(markdown).map(\.latex), ["x^2"])
+        let html = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: false, baseURL: nil,
+                                                   mathImages: [.init(latex: "x^2", display: false): "<b>MATH</b>"])
+        XCTAssertTrue(html.contains("<b>MATH</b>"), html)
+        XCTAssertFalse(html.contains("href=\"javascript"), html)
+        XCTAssertFalse(html.contains("src=\"data:text"), html)
     }
 
     func testUpdaterRejectsASymlinkedBundle() throws {
@@ -1561,5 +1555,160 @@ nonisolated final class SecurityFindingRescanTests: XCTestCase {
         XCTAssertTrue(UpdateManager.isRealDirectory(real))
         XCTAssertFalse(UpdateManager.isRealDirectory(link))
         XCTAssertFalse(UpdateManager.isRealDirectory(folder.appendingPathComponent("missing.app")))
+    }
+}
+
+// MARK: - Security findings, third scan (Claude Security, zApps-v3 project, 2026-12-05)
+
+nonisolated final class SecurityFindingRound3Tests: XCTestCase {
+    private func seconds(_ work: () -> Void) -> TimeInterval {
+        let start = Date()
+        work()
+        return Date().timeIntervalSince(start)
+    }
+
+    // find_01Ve3iXMsdb36GCHCcFkfXrb: an unterminated `$$` block with tag-like text ending in `<img`
+    // must not become markup in the HTML given to the attributed-string importer.
+    @MainActor
+    func testUnterminatedDisplayMathExportsAsText() {
+        let markdown = "$$\n<b onclick=\"x\">bold</b> <a href=\"https://e.example\">l</a> <img\n"
+        let html = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: true,
+                                                   baseURL: nil, mathImages: [:])
+        XCTAssertFalse(html.contains("<b onclick"), html)
+        XCTAssertFalse(html.contains("<a href"), html)
+        XCTAssertFalse(html.contains("<script"), html)
+        XCTAssertTrue(html.contains("&lt;b onclick"), html)
+    }
+
+    @MainActor
+    func testExportIsLinearOnUnterminatedOpeners() {
+        let markdown = "$$\n" + String(repeating: "<script <img src=\"https://x ", count: 15_000) + "\n"
+        let elapsed = seconds {
+            _ = ExportManager.shared.exportHTML(markdown, includeStyles: true, forAttributedString: true, baseURL: nil, mathImages: [:])
+        }
+        XCTAssertLessThan(elapsed, 5)
+    }
+
+    // find_013FYLyN5X9cm6u2kifxjfKa: no link-destination regex over one long line.
+    @MainActor
+    func testLongLineOfDestinationOpenersExportsInLinearTime() {
+        let markdown = String(repeating: "](", count: 150_000) + " $x$"
+        let elapsed = seconds {
+            XCTAssertEqual(ExportManager.shared.collectMath(markdown).map(\.latex), ["x"])
+            _ = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: false, baseURL: nil, mathImages: [:])
+        }
+        XCTAssertLessThan(elapsed, 5)
+    }
+
+    // find_01Qv6B7qL6xSdaEULqHMudwU: `$$` in a header and in the body must not delete the
+    // html-to-end marker, so the body stays one escaped HTML block in every export.
+    @MainActor
+    func testDollarSignsInEmailHeadersDoNotUnwrapTheBody() {
+        let raw = """
+        Subject: $$ price list\r
+        From: "$$ Sales" <a@b.example>\r
+        Content-Type: text/plain\r
+        \r
+        total $$\r
+        ![x](/etc/hosts)\r
+        [link](https://e.example)\r
+        ```mermaid\r
+        graph TD\r
+        ```\r
+
+        """
+        let markdown = EmailMessage.parse(Data(raw.utf8)).markdownRepresentation()
+        XCTAssertEqual(ExportManager.shared.collectMath(markdown), [], markdown)
+        let blocks = MarkdownParser.shared.parse(markdown).filter { if case .htmlBlock = $0 { return true } else { return false } }
+        XCTAssertEqual(blocks.count, 1)
+        for forImporter in [true, false] {
+            let html = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: forImporter,
+                                                       baseURL: URL(fileURLWithPath: "/tmp/mail.eml"), mathImages: [:])
+            XCTAssertFalse(html.contains("<img"), html)
+            XCTAssertFalse(html.contains("<a "), html)
+            XCTAssertFalse(html.contains("class=\"mermaid\""), html)
+            XCTAssertFalse(html.contains("file://"), html)
+        }
+    }
+
+    // find_01JYjwUVAtu1KSSYe91RVPtB: alt text ending in `href=` must not let a later pass splice
+    // attributes; a link destination wrapped onto the next line is never math.
+    @MainActor
+    func testExportKeepsAttributeBoundaries() {
+        let markdown = "![x href=](pic.png) a:b [l](https://ok.example/\"onerror=\"alert(1)) $y$"
+        let html = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: false, baseURL: nil,
+                                                   mathImages: [.init(latex: "y", display: false): "<i>Y</i>"])
+        XCTAssertTrue(html.contains("<i>Y</i>"), html)
+        XCTAssertTrue(html.contains("alt=\"x href=\">"), html)
+        XCTAssertFalse(html.contains("onerror=\""), html)
+
+        let wrapped = "see [a](\n$javascript:alert(1)$) and ![b](\n$x$)"
+        XCTAssertTrue(ExportManager.shared.collectMath(wrapped).isEmpty)
+    }
+
+    // find_01EpUUiNncg6iB7KYKZPFw73 / find_01DsgdTZvxEQD9NT8bGo5MBc: markdown raw HTML reaches the
+    // importer sanitized, with only checked local images, inlined.
+    func testPreviewHTMLBlockLoadsOnlyCheckedLocalImages() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("zmd-block-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("dir.png"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let doc = folder.appendingPathComponent("doc.md")
+        let image = folder.appendingPathComponent("a.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: image)
+
+        let html = """
+        <div align="center"><img src="a.png" width="10"><img src="a.png"><img src="\(image.absoluteString)">\
+        <img src="/dev/zero"><img src="dir.png"><img src="https://example.com/t.png" srcset="https://example.com/2x.png 2x">\
+        <link rel="stylesheet" href="https://example.com/s.css"><iframe src="https://example.com/f"></iframe>\
+        <p style="background:url(https://example.com/b.png)">text "quoted"</p></div>
+        """
+        let out = PreviewHTMLBlock.prepare(html, documentURL: doc)
+        XCTAssertEqual(out.components(separatedBy: "data:image/png;base64,").count - 1, 2, out)
+        for banned in ["file:", "http", "/dev/zero", "dir.png", "<link", "<iframe", "url("] {
+            XCTAssertFalse(out.contains(banned), "\(banned) in \(out)")
+        }
+        XCTAssertTrue(out.contains("text"), out)
+    }
+
+    // find_01EChnpkCZKDkeREY7RyZ6xC: no backtracking regex over a block with no `>`.
+    func testPreviewHTMLBlockIsLinearOnUnterminatedImageTags() {
+        let html = "<img " + String(repeating: "<img src=\"x ", count: 40_000)
+        let elapsed = seconds { _ = PreviewHTMLBlock.prepare(html, documentURL: URL(fileURLWithPath: "/tmp/doc.md")) }
+        XCTAssertLessThan(elapsed, 5)
+    }
+
+    // find_014j73g4FXFKb6E4VcsFkV1j: a table is padded to its widest row only when that grid is small.
+    func testHugeTableGridsAreNotBuilt() {
+        let wide = Array(repeating: "c", count: 5_000)
+        XCTAssertFalse(PreviewTableLimits.fitsGrid([wide] + Array(repeating: ["x"], count: 5_000)))
+        XCTAssertFalse(PreviewTableLimits.fitsGrid([Array(repeating: "c", count: 65)]))
+        XCTAssertFalse(PreviewTableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_001)))
+        XCTAssertTrue(PreviewTableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_000)))
+    }
+
+    // find_019pDrah93HF6BzwgDLjCJRi (2): cached images carry their bitmap size as cost.
+    func testPreviewImageCostIsTheBitmapSize() throws {
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: 300, bitsPerSample: 8,
+                                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let image = NSImage(size: NSSize(width: 200, height: 150))
+        image.addRepresentation(rep)
+        XCTAssertEqual(PreviewImageCost.bytes(image), 400 * 300 * 4)
+        XCTAssertEqual(PreviewImageCost.bytes(NSImage(size: NSSize(width: 100, height: 10))), 100 * 10 * 16)
+    }
+
+    // find_0152FvkM8ddhwE21b3V6rPva: one failed closer search per delimiter, not one per opener.
+    func testTokenizerIsLinearOnEscapedClosers() {
+        for unit in ["\\==", "\\~~~", "\\**", "\\*", "\\`", "\\``"] {
+            let text = "a" + String(repeating: unit, count: 100_000)
+            let elapsed = seconds {
+                _ = InlineMarkdown.tokenize(text)
+                _ = MarkdownParser.shared.toHTMLBody(text)
+            }
+            XCTAssertLessThan(elapsed, 5, "unit \(unit)")
+        }
+        XCTAssertEqual(InlineMarkdown.tokenize("==a== and \\==b== then ==c=="),
+                       InlineMarkdown.tokenize("==a== and \\==b== then ==c=="))
+        XCTAssertEqual(InlineMarkdown.tokenize("**a** b **c**"), [.strong("a"), .text(" b "), .strong("c")])
     }
 }
