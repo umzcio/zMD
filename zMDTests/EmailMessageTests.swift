@@ -1344,6 +1344,117 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
                        "a{display:flex}b{display:block;displayed:table}")
     }
 
+    /// Every `display` or `all` declaration a CSS parser would read in `css`, as (property, value)
+    /// with spaces removed. A declaration starts at the beginning or after `{`, `;` or `}`.
+    private func parsedDisplayDeclarations(_ css: String) -> [(String, String)] {
+        var found: [(String, String)] = []
+        let s = Array(css.lowercased().unicodeScalars)
+        var i = 0
+        var atStart = true
+        while i < s.count {
+            let c = s[i]
+            if c == "{" || c == ";" || c == "}" { atStart = true; i += 1; continue }
+            if CharacterSet.whitespacesAndNewlines.contains(c) { i += 1; continue }
+            if atStart {
+                var j = i
+                while j < s.count, s[j] != ":", s[j] != ";", s[j] != "{", s[j] != "}" { j += 1 }
+                let name = String(String.UnicodeScalarView(s[i..<j])).trimmingCharacters(in: .whitespaces)
+                if j < s.count, s[j] == ":", name == "display" || name == "all" {
+                    var k = j + 1
+                    while k < s.count, s[k] != ";", s[k] != "}" { k += 1 }
+                    var value = String(String.UnicodeScalarView(s[(j + 1)..<k]))
+                    value.unicodeScalars.removeAll { CharacterSet.whitespacesAndNewlines.contains($0) }
+                    found.append((name, value.replacingOccurrences(of: "!important", with: "", options: .literal)))
+                }
+            }
+            atStart = false
+            i += 1
+        }
+        return found
+    }
+
+    /// The CSS in sanitizer output: `<style>` bodies and `style` attribute values.
+    private func emittedCSS(_ html: String) -> [String] {
+        var css: [String] = []
+        var tokenizer = HTMLTokenizer(html)
+        var inStyle = false
+        while let token = tokenizer.next() {
+            switch token {
+            case .startTag(let name, let attributes, _):
+                inStyle = name == "style"
+                css += attributes.filter { $0.name == "style" }.map(\.value)
+            case .text(let text) where inStyle:
+                css.append(text)
+            case .endTag:
+                inStyle = false
+            default:
+                break
+            }
+        }
+        return css
+    }
+
+    private func assertNoTableDisplay(_ html: String, file: StaticString = #filePath, line: UInt = #line) {
+        let out = sanitize(html)
+        for css in emittedCSS(out) {
+            for (property, value) in parsedDisplayDeclarations(css) {
+                if property == "display" {
+                    XCTAssertTrue(CSSText.allowedDisplayValues.contains(value), "display:\(value) in \(out)", file: file, line: line)
+                } else {
+                    XCTAssertTrue(CSSText.allowedAllValues.contains(value), "all:\(value) in \(out)", file: file, line: line)
+                }
+            }
+        }
+    }
+
+    func testDisplayContentsCannotMergeTableParts() {
+        let rows = String(repeating: "<tr class=\"m\" style=\"display: contents\"><td>x</td></tr>", count: 50)
+            + String(repeating: "<tr><td>y</td></tr>", count: 50)
+        let inputs = [
+            "<table>\(rows)</table>",
+            "<style>.m { DISPLAY : Contents !important } tr{display:contents}</style><table>\(rows)</table>",
+            "<table style=\"display:contents\"><tr><td>a</td></tr></table><table style=\"display:contents\"><tr><td>b</td></tr></table>",
+            "<table><tbody style=\"display:contents\"><tr><td>a</td></tr></tbody></table>",
+        ]
+        for html in inputs {
+            assertNoTableDisplay(html)
+            XCTAssertFalse(sanitize(html).lowercased().contains("contents"), sanitize(html))
+        }
+    }
+
+    func testAllShorthandCannotInheritTableDisplay() {
+        let inputs = [
+            "<table><tr><td><div style=\"all: inherit\">x</div></td></tr></table>",
+            "<style>div { color: red; ALL:inherit !important } p{all:revert-layer}</style><div>x</div>",
+            "<div style=\"all:unset\">kept</div>",
+        ]
+        for html in inputs { assertNoTableDisplay(html) }
+        XCTAssertTrue(sanitize(inputs[2]).contains("all:unset"), sanitize(inputs[2]))
+    }
+
+    func testDisplayAfterABlockIsRestricted() {
+        let values = ["table", "TABLE-ROW", "table-cell !important", " inline-table ", "contents"]
+        for value in values {
+            let sheets = [
+                "@media print {} display: \(value)",
+                "div { @media print { a { color: red } } display:\(value) }",
+                "div { span { color: red } DISPLAY:\(value); }",
+                "div { span { } \n\t display :\(value) }",
+                "@font-face{font-family:x}div{display:\(value)}",
+            ]
+            for css in sheets {
+                assertNoTableDisplay("<style>\(css)</style><div>x</div>")
+                assertNoTableDisplay("<div style=\"\(css)\">x</div>")
+            }
+        }
+        // A style attribute never needs braces or at-rules: it is dropped rather than judged.
+        XCTAssertFalse(sanitize("<div style=\"@media x {} display: table; color: red\">x</div>").contains("style="))
+        // A value that runs into a block cannot be judged, so the stylesheet goes.
+        XCTAssertNil(CSSText.restrictingDisplay("display:hover { display: table }"))
+        XCTAssertEqual(CSSText.restrictingDisplay("@media x{}display:table;a{all:inherit}"),
+                       "@media x{}display:block;a{all:initial}")
+    }
+
     func testTableStructureStaysLinear() {
         let html = "<table>" + String(repeating: "<tr><td><div>", count: 200) + String(repeating: "</span><td>x", count: 100_000)
         let start = Date()

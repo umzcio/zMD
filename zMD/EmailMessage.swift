@@ -1281,7 +1281,10 @@ nonisolated enum EmailHTMLSanitizer {
     /// strings, so `"/*"` and `"*/"` in quoted values hid a `url(` between them from the check
     /// while the browser still fetched it (security finding, 2026-11).
     static func cleanDeclarations(_ css: String) -> String? {
-        guard let stripped = CSSText.strippingComments(css).map(CSSText.restrictingDisplay) else { return nil }
+        // A declaration list has no blocks or at-rules; braces would let a parser start a
+        // declaration where the scanner does not expect one, so such a style is dropped.
+        guard let stripped = CSSText.strippingComments(css).flatMap(CSSText.restrictingDisplay),
+              !CSSText.hasBlockSyntax(stripped) else { return nil }
         let kept = CSSText.splitTopLevel(stripped, on: ";")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !canFetch($0, ignoring: []) }
@@ -1295,7 +1298,7 @@ nonisolated enum EmailHTMLSanitizer {
     /// `</sty` and `le>` into an end tag the check had not seen (security finding, 2026-11).
     static func cleanStylesheet(_ css: String) -> String? {
         guard let stripped = CSSText.strippingComments(css),
-              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions).map(CSSText.restrictingDisplay) else { return nil }
+              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions).flatMap(CSSText.restrictingDisplay) else { return nil }
         // `src:` and `behavior:` are harmless once every url() is `none` (`@font-face { src: none }`).
         return canFetch(neutralized, ignoring: ["src:", "behavior:"]) ? nil : neutralized
     }
@@ -1615,29 +1618,46 @@ nonisolated enum CSSText {
     }
 
     /// `display` values a declaration may keep. A table display type makes WebKit build a
-    /// table grid out of `div`s and `span`s that the sanitizer's cell budget never sees
-    /// (security finding, 2026-12); `inherit` copies a cell's display and `var(…)` could hold
-    /// anything, so every value not listed here becomes `block`.
+    /// table grid out of `div`s and `span`s that the sanitizer's cell budget never sees, and
+    /// `contents` dissolves a row, section or table so its cells join a neighbour the budget
+    /// charged separately (security findings, 2026-12). `inherit` copies a cell's display and
+    /// `var(…)` could hold anything, so every value not listed here becomes `block`.
     static let allowedDisplayValues: Set<String> = [
         "none", "block", "inline", "inline-block", "list-item", "flex", "inline-flex", "flow-root",
-        "contents", "initial", "unset", "revert",
+        "initial", "unset", "revert",
     ]
 
-    /// `css` with the value of every `display` declaration outside the allowed set replaced by
-    /// `block` (keeping `!important`). Works for a declaration list and for a stylesheet. Input
-    /// has no comments and no backslashes (`strippingComments` refuses them), so the property
-    /// name cannot be escaped.
-    static func restrictingDisplay(_ css: String) -> String {
+    /// Values the `all` shorthand may keep. It sets `display` too: `all: inherit` copies a
+    /// table part's display onto its child. The rest become `initial`.
+    static let allowedAllValues: Set<String> = ["initial", "unset", "revert"]
+
+    /// `css` with every declaration that can set `display` restricted: `display` values outside
+    /// `allowedDisplayValues` become `block` and `all` values outside `allowedAllValues` become
+    /// `initial` (keeping `!important`). Works for a declaration list and for a stylesheet.
+    ///
+    /// A declaration can start wherever a CSS parser starts one: at the beginning, or after
+    /// `{`, `;` or `}` (the end of an at-rule block or nested rule). Missing the `}` case let
+    /// `@media x {} display: table` through (security finding, 2026-12). A value that runs into
+    /// `{` cannot be judged (a selector such as `display:hover {`, or a nested block), so the
+    /// result is nil and the caller drops the CSS. Input has no comments and no backslashes
+    /// (`strippingComments` refuses them), so a property name cannot be escaped.
+    static func restrictingDisplay(_ css: String) -> String? {
         let s = Array(css.unicodeScalars)
-        let name = Array("display".unicodeScalars)
+        let restricted: [(name: [Unicode.Scalar], allowed: Set<String>, fallback: String)] = [
+            (Array("display".unicodeScalars), allowedDisplayValues, "block"),
+            (Array("all".unicodeScalars), allowedAllValues, "initial"),
+        ]
         func isNameScalar(_ c: Unicode.Scalar) -> Bool {
             CharacterSet.alphanumerics.contains(c) || c == "-" || c == "_"
         }
         func isSpace(_ c: Unicode.Scalar) -> Bool { CharacterSet.whitespacesAndNewlines.contains(c) }
+        func lower(_ c: Unicode.Scalar) -> Unicode.Scalar {
+            (c >= "A" && c <= "Z") ? Unicode.Scalar(c.value + 32)! : c
+        }
         var out = String.UnicodeScalarView()
         var previous: Unicode.Scalar?   // last non-space scalar outside strings
         var i = 0
-        while i < s.count {
+        scan: while i < s.count {
             let c = s[i]
             if c == "\"" || c == "'", let end = stringEnd(s, from: i) {
                 out.append(contentsOf: s[i...end])
@@ -1645,18 +1665,22 @@ nonisolated enum CSSText {
                 i = end + 1
                 continue
             }
-            let startsDeclaration = previous == nil || previous == "{" || previous == ";"
-            if startsDeclaration, i + name.count <= s.count,
-               zip(s[i..<(i + name.count)], name).allSatisfy({ String($0.0).lowercased() == String($0.1) }),
-               i + name.count == s.count || !isNameScalar(s[i + name.count]) {
-                var colon = i + name.count
-                while colon < s.count, isSpace(s[colon]) { colon += 1 }
-                if colon < s.count, s[colon] == ":" {
+            let startsDeclaration = previous == nil || previous == "{" || previous == ";" || previous == "}"
+            if startsDeclaration {
+                for property in restricted {
+                    let n = property.name
+                    guard i + n.count <= s.count,
+                          zip(s[i..<(i + n.count)], n).allSatisfy({ lower($0.0) == $0.1 }),
+                          i + n.count == s.count || !isNameScalar(s[i + n.count]) else { continue }
+                    var colon = i + n.count
+                    while colon < s.count, isSpace(s[colon]) { colon += 1 }
+                    guard colon < s.count, s[colon] == ":" else { continue }
                     var end = colon + 1
                     var depth = 0
                     while end < s.count {
                         let d = s[end]
                         if d == "\"" || d == "'", let close = stringEnd(s, from: end) { end = close + 1; continue }
+                        if d == "{" { return nil }
                         if d == "(" { depth += 1 } else if d == ")" { depth = max(0, depth - 1) }
                         else if depth == 0, d == ";" || d == "}" { break }
                         end += 1
@@ -1665,11 +1689,11 @@ nonisolated enum CSSText {
                     value.unicodeScalars.removeAll(where: isSpace)
                     let important = value.hasSuffix("!important")
                     if important { value.removeLast("!important".count) }
-                    let kept = allowedDisplayValues.contains(value) ? value : "block"
-                    out.append(contentsOf: "display:\(kept)\(important ? " !important" : "")".unicodeScalars)
+                    let kept = property.allowed.contains(value) ? value : property.fallback
+                    out.append(contentsOf: "\(String(String.UnicodeScalarView(n))):\(kept)\(important ? " !important" : "")".unicodeScalars)
                     previous = ":"
                     i = end
-                    continue
+                    continue scan
                 }
             }
             out.append(c)
@@ -1677,6 +1701,20 @@ nonisolated enum CSSText {
             i += 1
         }
         return String(out)
+    }
+
+    /// True when `css` has `{`, `}` or `@` outside strings: block or at-rule syntax, which a
+    /// declaration list (a `style` attribute) never needs.
+    static func hasBlockSyntax(_ css: String) -> Bool {
+        let s = Array(css.unicodeScalars)
+        var i = 0
+        while i < s.count {
+            let c = s[i]
+            if c == "\"" || c == "'", let end = stringEnd(s, from: i) { i = end + 1; continue }
+            if c == "{" || c == "}" || c == "@" { return true }
+            i += 1
+        }
+        return false
     }
 
     /// Splits on `separator` outside strings and parentheses. Input has no comments.
