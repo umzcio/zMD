@@ -1234,3 +1234,120 @@ nonisolated final class EmailSecurityRound3Tests: XCTestCase {
         XCTAssertTrue(out.contains("&quot;q&quot;"), out)
     }
 }
+
+// MARK: - Security findings, fourth scan (Claude Security, zApps-v3 project, 2026-12-06)
+
+nonisolated final class EmailSecurityRound4Tests: XCTestCase {
+    /// Rows × widest row of every table, from the explicit structure of `html` (sanitizer output
+    /// is fully explicit: every element is closed). Fails the test when the structure has anything
+    /// an HTML parser would place differently: a cell outside a row, a row outside its table or
+    /// section, a table or other element directly in table context.
+    private func gridSlots(_ html: String, file: StaticString = #filePath, line: UInt = #line) -> Int {
+        let contexts: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"]
+        let voids: Set<String> = ["br", "col", "hr", "img", "wbr"]
+        var stack: [String] = []
+        var tables: [(rows: Int, widest: Int, row: Int)] = []
+        var total = 0
+        var tokenizer = HTMLTokenizer(html)
+        while let token = tokenizer.next() {
+            switch token {
+            case .startTag(let name, let attributes, _):
+                let parent = stack.last ?? "body"
+                switch name {
+                case "td", "th":
+                    XCTAssertEqual(parent, "tr", "cell outside a row", file: file, line: line)
+                    let span = attributes.first { $0.name == "colspan" }.flatMap { Int($0.value) } ?? 1
+                    tables[tables.count - 1].row += span
+                    tables[tables.count - 1].widest = max(tables[tables.count - 1].widest, tables[tables.count - 1].row)
+                case "tr":
+                    XCTAssertTrue(["table", "tbody", "thead", "tfoot"].contains(parent), "row in \(parent)", file: file, line: line)
+                    tables[tables.count - 1].rows += 1
+                    tables[tables.count - 1].row = 0
+                case "tbody", "thead", "tfoot", "caption", "colgroup":
+                    XCTAssertEqual(parent, "table", "\(name) in \(parent)", file: file, line: line)
+                case "table":
+                    XCTAssertFalse(contexts.contains(parent) || parent == "caption", "table in \(parent)", file: file, line: line)
+                    tables.append((0, 0, 0))
+                case "col":
+                    break
+                default:
+                    XCTAssertFalse(contexts.contains(parent), "\(name) in \(parent)", file: file, line: line)
+                }
+                if !voids.contains(name) { stack.append(name) }
+            case .endTag(let name):
+                XCTAssertEqual(stack.last, name, "output is not explicitly balanced", file: file, line: line)
+                if !stack.isEmpty { stack.removeLast() }
+                if name == "table", let done = tables.popLast() { total += done.rows * done.widest }
+            default:
+                break
+            }
+        }
+        return total
+    }
+
+    private func sanitize(_ html: String) -> String {
+        EmailHTMLSanitizer.sanitize(html, inlineParts: [:]).html
+    }
+
+    func testImpliedRowsAndSectionsAreChargedToTheBudget() {
+        let wide = "<table><tr>" + String(repeating: "<td>c</td>", count: 3_000) + "</tr>"
+        let shapes = [
+            wide + String(repeating: "<td>x</td></tr>", count: 3_000) + "</table>",          // cells after </tr>
+            wide + String(repeating: "<tbody><td>x</td>", count: 3_000) + "</table>",        // implied rows per section
+            wide + String(repeating: "<thead><tr><td>x</td></thead>", count: 3_000) + "</table>",
+            "<table><tr><td>a</td>" + String(repeating: "<table><tr><td>x</td></tr></table>", count: 3_000) + "</tr></table>",
+            "<table>" + String(repeating: "<td>x</td>", count: 3_000) + "</table>",           // cells straight in table
+            "<table><caption><table><tr>" + String(repeating: "<td>x</td>", count: 3_000) + "</tr></table></caption></table>",
+            "<div><table><tr><td><div>" + String(repeating: "</div><td>x", count: 3_000) + "</table></div>",
+        ]
+        for html in shapes {
+            let slots = gridSlots(sanitize(html))
+            XCTAssertLessThanOrEqual(slots, EmailHTMLSanitizer.maxTableCells)
+        }
+    }
+
+    func testEndTagsDoNotReachOutOfATable() {
+        // `</td>` and `</div>` inside an inner table are ignored by a parser; closing the outer
+        // cell here would charge the inner table's rows to the outer one.
+        let html = "<div><table><tr><td><table><tr><td>a</td></div></td></tr></table></td></tr></table>"
+        let out = sanitize(html)
+        _ = gridSlots(out)
+        XCTAssertTrue(out.contains("<table><tr><td><table><tr><td>a</td></tr></table></td></tr></table>"), out)
+    }
+
+    func testOrdinaryTablesAreUnchanged() {
+        let html = "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+        XCTAssertEqual(sanitize(html), html)
+        // Missing end tags are filled in where a parser would imply them.
+        XCTAssertEqual(sanitize("<table><tr><td>1<td>2<tr><td>3</table>"),
+                       "<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>")
+    }
+
+    func testCSSCannotMakeTablesOutOfOtherElements() {
+        let html = """
+        <style>.r { color: red; DISPLAY : table-row !important } .c{display:inline table}</style>
+        <div style="display: table"><p style="display:table-cell;color:blue">x</p>\
+        <span style="display:var(--t)">y</span><b style="display: inherit">z</b><i style="display:block">w</i></div>
+        """
+        let out = sanitize(html)
+        var squashed = out.lowercased()
+        squashed.unicodeScalars.removeAll { CharacterSet.whitespacesAndNewlines.contains($0) }
+        XCTAssertFalse(squashed.contains("display:table"), out)
+        XCTAssertFalse(squashed.contains("display:inline-table"), out)
+        XCTAssertFalse(squashed.contains("display:inlinetable"), out)
+        XCTAssertFalse(squashed.contains("display:var"), out)
+        XCTAssertFalse(squashed.contains("display:inherit"), out)
+        XCTAssertTrue(squashed.contains("display:block!important"), out)
+        XCTAssertTrue(out.contains("color:blue") || out.contains("color: blue"), out)
+        XCTAssertTrue(squashed.contains("display:block"), out)
+        XCTAssertEqual(CSSText.restrictingDisplay("a{display:flex}b{display:grid;displayed:table}"),
+                       "a{display:flex}b{display:block;displayed:table}")
+    }
+
+    func testTableStructureStaysLinear() {
+        let html = "<table>" + String(repeating: "<tr><td><div>", count: 200) + String(repeating: "</span><td>x", count: 100_000)
+        let start = Date()
+        _ = sanitize(html)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+    }
+}

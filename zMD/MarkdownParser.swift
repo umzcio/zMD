@@ -961,6 +961,9 @@ nonisolated final class MarkdownParser: Sendable {
             let safeLatex = latex.replacingOccurrences(of: "</", with: "<\\/", options: .literal)
             return "<div class=\"math-display\"><script type=\"math/tex; mode=display\">\(safeLatex)</script></div>\n"
         case .table(let rows):
+            guard TableLimits.fitsGrid(rows) else {
+                return rows.map { "<p>\(formatInlineHTML(rendering, $0.joined(separator: " | ")))</p>\n" }.joined()
+            }
             var html = "<table>\n"
             for (rowIndex, row) in rows.enumerated() {
                 html += "<tr>"
@@ -1254,5 +1257,23 @@ nonisolated final class MarkdownParser: Sendable {
         }
 
         return headings
+    }
+}
+
+// MARK: - Table limits
+
+/// The largest table any renderer lays out as a grid. Every grid renderer pads each row to the
+/// widest row: the preview builds an `NSTextTableBlock` per slot, DOCX writes a `<w:tc>` per
+/// slot, and WebKit's importer (PDF, RTF) allocates its table grid the same way. So a few KB
+/// of markdown (one row of thousands of cells, then thousands of short rows) asked for 10^7+
+/// slots (security findings, 2026-12). Past these limits a table becomes plain rows, which
+/// grow only with the source. One policy for every consumer of `Element.table`.
+nonisolated enum TableLimits {
+    static let maxColumns = 64
+    static let maxCells = 20_000
+
+    static func fitsGrid(_ rows: [[String]]) -> Bool {
+        let columns = rows.map(\.count).max() ?? 0
+        return columns <= maxColumns && rows.count * columns <= maxCells
     }
 }

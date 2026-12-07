@@ -997,6 +997,8 @@ nonisolated enum EmailHTMLSanitizer {
         private var refusedInlineImages = Set<String>()
         /// Shape of each open `<table>`, innermost last.
         private var tables: [TableShape] = []
+        /// Index in `openElements` of each open `<table>`, innermost last.
+        private var tableIndices: [Int] = []
         private var tableCellBudget = EmailHTMLSanitizer.maxTableCells
 
         init(inlineParts: [String: EmailMessage.Attachment], inlineImageBudget: Int) {
@@ -1021,6 +1023,7 @@ nonisolated enum EmailHTMLSanitizer {
                 return
             }
             let isVoid = EmailHTMLSanitizer.voidElements.contains(name)
+            guard placeInTable(name) else { return }   // unwrapped: the tag goes, content stays
             // Past the depth cap a start tag is unwrapped, so `close` never searches a stack
             // longer than the cap — N unclosed tags then M stray end tags used to cost N × M.
             if !isVoid, openElements.count >= EmailHTMLSanitizer.maxOpenElements { return }
@@ -1051,8 +1054,73 @@ nonisolated enum EmailHTMLSanitizer {
             if !isVoid {
                 openElements.append(name)
                 openCounts[name, default: 0] += 1
-                if name == "table" { tables.append(TableShape()) }
+                if name == "table" {
+                    tables.append(TableShape())
+                    tableIndices.append(openElements.count - 1)
+                }
             }
+        }
+
+        private static let tableSections: Set<String> = ["tbody", "thead", "tfoot"]
+        /// Elements whose children an HTML parser places by table rules, not where they appear.
+        private static let tableContexts: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"]
+        private static let tableParts: Set<String> = ["tbody", "thead", "tfoot", "tr", "td", "th", "caption", "colgroup"]
+
+        /// HTML's table rules, applied before a tag is written, so that the output has no
+        /// structure an HTML parser would infer differently. Every cell is written inside an
+        /// explicit row of the innermost open table, every row inside that table or one of its
+        /// sections, and no table starts directly in table context. The cell budget is charged
+        /// to the table the importer will actually put the cell in: implied rows, re-opened
+        /// sections and tables nested straight into a row used to grow a grid the budget never
+        /// saw (security finding, 2026-12). Elements a parser would close implicitly (an open
+        /// cell when the next cell starts, …) are closed explicitly. Returns false to unwrap.
+        private mutating func placeInTable(_ name: String) -> Bool {
+            switch name {
+            case "td", "th":
+                guard let table = tableIndices.last else { return false }
+                if let cell = lastOpenIndex(above: table, where: { $0 == "td" || $0 == "th" }) { pop(to: cell) }
+                switch openElements.last {
+                case "tr":
+                    return true
+                case let top? where top == "table" || Self.tableSections.contains(top):
+                    open("tr", attributes: [])   // the row a parser would imply, charged as one
+                    return openElements.last == "tr"
+                default:
+                    return false
+                }
+            case "tr":
+                guard let table = tableIndices.last else { return false }
+                if let row = lastOpenIndex(above: table, where: { $0 == "tr" }) { pop(to: row) }
+                guard let top = openElements.last else { return false }
+                return top == "table" || Self.tableSections.contains(top)
+            case "tbody", "thead", "tfoot", "caption", "colgroup":
+                guard let table = tableIndices.last else { return false }
+                if table + 1 < openElements.count, Self.tableParts.contains(openElements[table + 1]) { pop(to: table + 1) }
+                return openElements.last == "table"
+            case "col":
+                return openElements.last == "colgroup" || openElements.last == "table"
+            case "table":
+                guard let top = openElements.last else { return true }
+                return !Self.tableContexts.contains(top) && top != "caption"
+            default:
+                guard let top = openElements.last else { return true }
+                return !Self.tableContexts.contains(top)
+            }
+        }
+
+        /// The highest open element above `floor` matching `predicate`. Searches at most
+        /// `maxOpenElements` entries.
+        private func lastOpenIndex(above floor: Int, where predicate: (String) -> Bool) -> Int? {
+            var index = openElements.count - 1
+            while index > floor {
+                if predicate(openElements[index]) { return index }
+                index -= 1
+            }
+            return nil
+        }
+
+        private mutating func pop(to index: Int) {
+            while openElements.count > index { popElement() }
         }
 
         /// The attributes to emit for a row, cell or column of the innermost table, or nil to
@@ -1085,9 +1153,25 @@ nonisolated enum EmailHTMLSanitizer {
         /// Closes `name` and anything opened inside it; an end tag with no open element is ignored.
         /// O(1) for an end tag with nothing open to close; otherwise the elements searched are the
         /// ones popped, so the total is linear.
+        ///
+        /// Like an HTML parser, an end tag does not reach past its scope: a table part's end tag
+        /// stops at the innermost table, and any other element's stops at a table, cell or
+        /// caption. Closing across those left this builder in a different table than the
+        /// importer, charging cells to the wrong table (security finding, 2026-12).
         mutating func close(_ name: String) {
-            guard openCounts[name, default: 0] > 0, let index = openElements.lastIndex(of: name) else { return }
-            while openElements.count > index { popElement() }
+            guard openCounts[name, default: 0] > 0 else { return }
+            let isTablePart = Self.tableParts.contains(name)
+            var index = openElements.count - 1
+            while index >= 0 {
+                let open = openElements[index]
+                if open == name { break }
+                if name != "table", open == "table" || (!isTablePart && (open == "td" || open == "th" || open == "caption")) {
+                    return
+                }
+                index -= 1
+            }
+            guard index >= 0 else { return }
+            pop(to: index)
         }
 
         mutating func closeAll() {
@@ -1097,7 +1181,10 @@ nonisolated enum EmailHTMLSanitizer {
         private mutating func popElement() {
             let name = openElements.removeLast()
             openCounts[name, default: 1] -= 1
-            if name == "table" { tables.removeLast() }
+            if name == "table" {
+                tables.removeLast()
+                tableIndices.removeLast()
+            }
             html += "</\(name)>"
         }
 
@@ -1194,7 +1281,7 @@ nonisolated enum EmailHTMLSanitizer {
     /// strings, so `"/*"` and `"*/"` in quoted values hid a `url(` between them from the check
     /// while the browser still fetched it (security finding, 2026-11).
     static func cleanDeclarations(_ css: String) -> String? {
-        guard let stripped = CSSText.strippingComments(css) else { return nil }
+        guard let stripped = CSSText.strippingComments(css).map(CSSText.restrictingDisplay) else { return nil }
         let kept = CSSText.splitTopLevel(stripped, on: ";")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !canFetch($0, ignoring: []) }
@@ -1208,7 +1295,7 @@ nonisolated enum EmailHTMLSanitizer {
     /// `</sty` and `le>` into an end tag the check had not seen (security finding, 2026-11).
     static func cleanStylesheet(_ css: String) -> String? {
         guard let stripped = CSSText.strippingComments(css),
-              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions) else { return nil }
+              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions).map(CSSText.restrictingDisplay) else { return nil }
         // `src:` and `behavior:` are harmless once every url() is `none` (`@font-face { src: none }`).
         return canFetch(neutralized, ignoring: ["src:", "behavior:"]) ? nil : neutralized
     }
@@ -1522,6 +1609,71 @@ nonisolated enum CSSText {
                 continue
             }
             out.append(c)
+            i += 1
+        }
+        return String(out)
+    }
+
+    /// `display` values a declaration may keep. A table display type makes WebKit build a
+    /// table grid out of `div`s and `span`s that the sanitizer's cell budget never sees
+    /// (security finding, 2026-12); `inherit` copies a cell's display and `var(…)` could hold
+    /// anything, so every value not listed here becomes `block`.
+    static let allowedDisplayValues: Set<String> = [
+        "none", "block", "inline", "inline-block", "list-item", "flex", "inline-flex", "flow-root",
+        "contents", "initial", "unset", "revert",
+    ]
+
+    /// `css` with the value of every `display` declaration outside the allowed set replaced by
+    /// `block` (keeping `!important`). Works for a declaration list and for a stylesheet. Input
+    /// has no comments and no backslashes (`strippingComments` refuses them), so the property
+    /// name cannot be escaped.
+    static func restrictingDisplay(_ css: String) -> String {
+        let s = Array(css.unicodeScalars)
+        let name = Array("display".unicodeScalars)
+        func isNameScalar(_ c: Unicode.Scalar) -> Bool {
+            CharacterSet.alphanumerics.contains(c) || c == "-" || c == "_"
+        }
+        func isSpace(_ c: Unicode.Scalar) -> Bool { CharacterSet.whitespacesAndNewlines.contains(c) }
+        var out = String.UnicodeScalarView()
+        var previous: Unicode.Scalar?   // last non-space scalar outside strings
+        var i = 0
+        while i < s.count {
+            let c = s[i]
+            if c == "\"" || c == "'", let end = stringEnd(s, from: i) {
+                out.append(contentsOf: s[i...end])
+                previous = c
+                i = end + 1
+                continue
+            }
+            let startsDeclaration = previous == nil || previous == "{" || previous == ";"
+            if startsDeclaration, i + name.count <= s.count,
+               zip(s[i..<(i + name.count)], name).allSatisfy({ String($0.0).lowercased() == String($0.1) }),
+               i + name.count == s.count || !isNameScalar(s[i + name.count]) {
+                var colon = i + name.count
+                while colon < s.count, isSpace(s[colon]) { colon += 1 }
+                if colon < s.count, s[colon] == ":" {
+                    var end = colon + 1
+                    var depth = 0
+                    while end < s.count {
+                        let d = s[end]
+                        if d == "\"" || d == "'", let close = stringEnd(s, from: end) { end = close + 1; continue }
+                        if d == "(" { depth += 1 } else if d == ")" { depth = max(0, depth - 1) }
+                        else if depth == 0, d == ";" || d == "}" { break }
+                        end += 1
+                    }
+                    var value = String(String.UnicodeScalarView(s[(colon + 1)..<end])).lowercased()
+                    value.unicodeScalars.removeAll(where: isSpace)
+                    let important = value.hasSuffix("!important")
+                    if important { value.removeLast("!important".count) }
+                    let kept = allowedDisplayValues.contains(value) ? value : "block"
+                    out.append(contentsOf: "display:\(kept)\(important ? " !important" : "")".unicodeScalars)
+                    previous = ":"
+                    i = end
+                    continue
+                }
+            }
+            out.append(c)
+            if !isSpace(c) { previous = c }
             i += 1
         }
         return String(out)

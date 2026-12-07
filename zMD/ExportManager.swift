@@ -886,7 +886,13 @@ class ExportManager {
                 }
 
             case .table(let rows):
-                xml += generateTableXML(rows: rows)
+                // Same limit as the preview: generateTableXML writes a cell for every row ×
+                // widest-row slot, so an oversized table becomes one paragraph per row.
+                if TableLimits.fitsGrid(rows) {
+                    xml += generateTableXML(rows: rows)
+                } else {
+                    for row in rows { xml += createNormalParagraph(text: row.joined(separator: " | ")) }
+                }
 
             case .image(let alt, let path):
                 xml += createImageParagraph(path: path, alt: alt, baseURL: baseURL)

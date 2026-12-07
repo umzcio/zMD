@@ -1270,7 +1270,7 @@ struct MarkdownTextView: NSViewRepresentable {
         let boldFont = NSFont.systemFont(ofSize: 13 * zoomLevel, weight: .semibold)
         let columnCount = rows.map { $0.count }.max() ?? 1
 
-        guard PreviewTableLimits.fitsGrid(rows) else {
+        guard TableLimits.fitsGrid(rows) else {
             // Too big to pad into a grid: one plain line per row, proportional to the source.
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.textColor]
             for (rowIndex, row) in rows.enumerated() {
@@ -2357,21 +2357,5 @@ nonisolated enum PreviewHTMLBlock {
             .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
             .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
             .replacingOccurrences(of: ">", with: "&gt;", options: .literal)
-    }
-}
-
-// MARK: - Table limits
-
-/// The preview pads every table row to the widest row and builds an `NSTextTableBlock` per
-/// position, so a few KB of markdown (one row of thousands of cells, then thousands of short
-/// rows) asked for 10^7+ cells on the main thread (security finding, 2026-12). Tables past
-/// these limits render as plain rows instead.
-nonisolated enum PreviewTableLimits {
-    static let maxColumns = 64
-    static let maxCells = 20_000
-
-    static func fitsGrid(_ rows: [[String]]) -> Bool {
-        let columns = rows.map(\.count).max() ?? 0
-        return columns <= maxColumns && rows.count * columns <= maxCells
     }
 }

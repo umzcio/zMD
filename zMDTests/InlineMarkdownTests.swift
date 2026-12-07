@@ -1705,10 +1705,27 @@ nonisolated final class SecurityFindingRound3Tests: XCTestCase {
     // find_014j73g4FXFKb6E4VcsFkV1j: a table is padded to its widest row only when that grid is small.
     func testHugeTableGridsAreNotBuilt() {
         let wide = Array(repeating: "c", count: 5_000)
-        XCTAssertFalse(PreviewTableLimits.fitsGrid([wide] + Array(repeating: ["x"], count: 5_000)))
-        XCTAssertFalse(PreviewTableLimits.fitsGrid([Array(repeating: "c", count: 65)]))
-        XCTAssertFalse(PreviewTableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_001)))
-        XCTAssertTrue(PreviewTableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_000)))
+        XCTAssertFalse(TableLimits.fitsGrid([wide] + Array(repeating: ["x"], count: 5_000)))
+        XCTAssertFalse(TableLimits.fitsGrid([Array(repeating: "c", count: 65)]))
+        XCTAssertFalse(TableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_001)))
+        XCTAssertTrue(TableLimits.fitsGrid(Array(repeating: Array(repeating: "c", count: 10), count: 2_000)))
+    }
+
+    // find_01KNGuCfQSpUpmr5f7gU1UrF: DOCX and export HTML use the same table limit as the preview.
+    @MainActor
+    func testOversizedTablesExportAsRows() {
+        let header = "|" + String(repeating: " |", count: 5_000)
+        let markdown = ([header, "|---|"] + Array(repeating: "| x |", count: 5_000)).joined(separator: "\n")
+        let start = Date()
+        let xml = ExportManager.shared.generateDocumentXML(markdown: markdown)
+        let html = MarkdownParser.shared.toHTMLBody(markdown)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertFalse(xml.contains("<w:tbl>"))
+        XCTAssertLessThan(xml.utf8.count, markdown.utf8.count * 200, "DOCX grows with the source")
+        XCTAssertFalse(html.contains("<table"))
+        let small = "| a | b |\n|---|---|\n| 1 | 2 |"
+        XCTAssertTrue(ExportManager.shared.generateDocumentXML(markdown: small).contains("<w:tbl>"))
+        XCTAssertTrue(MarkdownParser.shared.toHTMLBody(small).contains("<table>"))
     }
 
     // find_019pDrah93HF6BzwgDLjCJRi (2): cached images carry their bitmap size as cost.
