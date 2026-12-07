@@ -1098,7 +1098,6 @@ struct MarkdownTextView: NSViewRepresentable {
     }
 
     private func appendCodeBlock(code: String, language: String? = nil, to result: NSMutableAttributedString) {
-        // Warp-style code block: dark background, rounded corners feel, language label
         let blockStart = result.length
 
         // Code block background color - adapt to current appearance
@@ -1107,56 +1106,55 @@ struct MarkdownTextView: NSViewRepresentable {
             ? NSColor(calibratedWhite: 0.12, alpha: 1.0)
             : NSColor(calibratedWhite: 0.95, alpha: 1.0)
 
-        // Top border with padding
-        let topBorder = "  ╭" + String(repeating: "─", count: 76) + "╮\n"
-        result.append(NSAttributedString(string: topBorder, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11 * zoomLevel, weight: .regular),
-            .foregroundColor: NSColor.tertiaryLabelColor
-        ]))
+        // One NSTextBlock for the whole block: a real box, laid out by the text system, with
+        // its own background, border and padding that span the column. Every line of the code
+        // is a paragraph in that block, so a long line wraps inside the box. The old box was
+        // drawn with ╭─╮ and │ characters at a fixed 76 columns of a smaller font: long lines
+        // ran past its right edge, wrapped lines restarted at the left margin outside it, and
+        // the background stopped at each line's last glyph.
+        let block = NSTextBlock()
+        block.setContentWidth(100, type: .percentageValueType)   // unset, the box shrinks to one glyph
+        block.backgroundColor = codeBackground
+        block.setBorderColor(NSColor.separatorColor)
+        block.setWidth(1, type: .absoluteValueType, for: .border)
+        block.setWidth(12 * zoomLevel, type: .absoluteValueType, for: .padding)
+        // No margin: the block paints its background into the margin too, which drew a second
+        // band outside the border. Spacing comes from the paragraphs around the block.
 
-        // Add background and left border to each line (with per-line syntax highlighting)
-        let codeLines = code.components(separatedBy: .newlines)
-        let result2 = NSMutableAttributedString()
+        func blockStyle(alignment: NSTextAlignment = .natural) -> NSParagraphStyle {
+            let style = NSMutableParagraphStyle()
+            style.textBlocks = [block]
+            style.alignment = alignment
+            style.lineSpacing = 2 * zoomLevel
+            return style
+        }
+        let codeStyle = blockStyle()
+        let codeFont = NSFont.monospacedSystemFont(ofSize: 13 * zoomLevel, weight: .regular)
 
-        for line in codeLines {
-            // Add left border
-            result2.append(NSAttributedString(string: "  │ ", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 11 * zoomLevel, weight: .regular),
-                .foregroundColor: NSColor.tertiaryLabelColor
-            ]))
+        for line in code.components(separatedBy: .newlines) {
+            let highlighted = NSMutableAttributedString(
+                attributedString: SyntaxHighlighter.shared.highlight(code: line, language: language, fontSize: 13 * zoomLevel)
+            )
+            // The newline carries the code font so an empty line is a full code line tall.
+            highlighted.append(NSAttributedString(string: "\n", attributes: [.font: codeFont]))
+            highlighted.addAttribute(.paragraphStyle, value: codeStyle, range: NSRange(location: 0, length: highlighted.length))
+            result.append(highlighted)
+        }
 
-            // Add highlighted code line
-            let highlightedLine = SyntaxHighlighter.shared.highlight(code: line, language: language, fontSize: 13 * zoomLevel)
-            let mutableLine = NSMutableAttributedString(attributedString: highlightedLine)
-
-            // Add background to the line
-            let lineRange = NSRange(location: 0, length: mutableLine.length)
-            mutableLine.addAttribute(.backgroundColor, value: codeBackground, range: lineRange)
-
-            result2.append(mutableLine)
-            result2.append(NSAttributedString(string: "\n", attributes: [
-                .backgroundColor: codeBackground
+        // Language label in the bottom-right corner of the box (the copy button takes the top
+        // right when the pointer is over the block).
+        if let language, !language.isEmpty {
+            result.append(NSAttributedString(string: language.lowercased() + "\n", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10 * zoomLevel, weight: .regular),
+                .foregroundColor: NSColor.tertiaryLabelColor,
+                .paragraphStyle: blockStyle(alignment: .right)
             ]))
         }
 
-        result.append(result2)
-
-        // Bottom border with language label
-        let langLabel = language?.lowercased() ?? "text"
-        // C2: clamp at 0 — a long language label would make this count negative, and
-        // String(repeating:count:) with a negative count is a precondition failure (crash on render).
-        let labelPadding = max(0, 76 - langLabel.count - 1)
-        let bottomBorder = "  ╰" + String(repeating: "─", count: labelPadding) + " " + langLabel + "╯\n"
-        result.append(NSAttributedString(string: bottomBorder, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11 * zoomLevel, weight: .regular),
-            .foregroundColor: NSColor.tertiaryLabelColor
-        ]))
-
-        // Tag the whole block (borders included) with its RAW source so PreviewTextView can
-        // offer a copy button. Selecting a rendered block by hand copies the box-drawing
-        // borders and the "│ " line prefixes along with the code — the payload is the only
-        // clean copy. A fresh object per block keeps adjacent blocks from merging into one
-        // effective range (attribute runs coalesce on value equality; NSObject = identity).
+        // Tag the whole block with its RAW source so PreviewTextView can offer a copy button;
+        // the rendered text also holds the language label, so the payload is the clean copy.
+        // A fresh object per block keeps adjacent blocks from merging into one effective
+        // range (attribute runs coalesce on value equality; NSObject = identity).
         result.addAttribute(
             PreviewTextView.codeBlockKey,
             value: CodeBlockPayload(code: code),

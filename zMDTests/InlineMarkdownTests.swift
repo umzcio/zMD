@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import JavaScriptCore
 @testable import zMD
 
@@ -1752,5 +1753,53 @@ nonisolated final class SecurityFindingRound3Tests: XCTestCase {
         XCTAssertEqual(InlineMarkdown.tokenize("==a== and \\==b== then ==c=="),
                        InlineMarkdown.tokenize("==a== and \\==b== then ==c=="))
         XCTAssertEqual(InlineMarkdown.tokenize("**a** b **c**"), [.strong("a"), .text(" b "), .strong("c")])
+    }
+}
+
+
+// MARK: - Code block box
+
+/// Code blocks render as one `NSTextBlock` box, not box-drawing characters: the drawn box was a
+/// fixed 76 columns, so long lines ran past it and wrapped lines restarted outside it.
+nonisolated final class CodeBlockRenderingTests: XCTestCase {
+    @MainActor
+    func testCodeBlockIsOneTextBlockWithNoDrawnBorder() throws {
+        let markdown = "Intro\n\n```sh\n" + String(repeating: "word ", count: 60) + "\n\nsecond line\n```\n\nAfter."
+        let view = MarkdownTextView(
+            content: markdown, baseURL: nil, directoryBookmark: nil, allowsRemoteContent: true, documentId: UUID(),
+            scrollToHeadingId: .constant(nil), searchText: "", currentMatchIndex: 0,
+            fontStyle: .system, zoomLevel: 1, initialScrollPosition: 0,
+            onScrollPositionChanged: nil, onMatchCountChanged: nil, onScrollPercentChanged: nil, scrollToPercent: nil,
+            isRegexSearch: false, isCaseSensitive: false, contentAlignment: .center, contentWidth: .medium,
+            onToggleTask: nil)
+        let host = NSHostingView(rootView: view.frame(width: 700, height: 500))
+        // Never ordered front, so nothing appears on screen.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+                              styleMask: .borderless, backing: .buffered, defer: true)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+
+        func previewTextView(in view: NSView) -> PreviewTextView? {
+            if let match = view as? PreviewTextView { return match }
+            for subview in view.subviews { if let match = previewTextView(in: subview) { return match } }
+            return nil
+        }
+        let storage = try XCTUnwrap(previewTextView(in: host)?.textStorage)
+        let text = storage.string as NSString
+        XCTAssertFalse(storage.string.contains("╭") || storage.string.contains("│") || storage.string.contains("╯"))
+
+        let codeStart = text.range(of: "word word").location
+        let labelRange = text.range(of: "sh\n", options: .backwards)
+        XCTAssertNotEqual(codeStart, NSNotFound)
+        var blocks = Set<ObjectIdentifier>()
+        storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: codeStart, length: NSMaxRange(labelRange) - codeStart)) { value, _, _ in
+            let textBlocks = (value as? NSParagraphStyle)?.textBlocks ?? []
+            XCTAssertEqual(textBlocks.count, 1, "every code line and the label sit in the box")
+            textBlocks.forEach { blocks.insert(ObjectIdentifier($0)) }
+        }
+        XCTAssertEqual(blocks.count, 1, "one box for the whole block")
+        let after = text.range(of: "After.").location
+        XCTAssertTrue(((storage.attribute(.paragraphStyle, at: after, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks ?? []).isEmpty)
     }
 }
