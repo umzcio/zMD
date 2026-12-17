@@ -1279,12 +1279,15 @@ nonisolated enum EmailHTMLSanitizer {
     /// Every decision is made on the exact text that is emitted, by a scanner that knows CSS
     /// strings and comments. The old version stripped `/* … */` with a regex that did not know
     /// strings, so `"/*"` and `"*/"` in quoted values hid a `url(` between them from the check
-    /// while the browser still fetched it (security finding, 2026-11).
+    /// while the browser still fetched it (security finding, 2026-11). Removing a comment must
+    /// not leave a `/*` that only forms after stripping, which the browser reads as a comment
+    /// and the scanner reads through (security finding, 2026-12).
     static func cleanDeclarations(_ css: String) -> String? {
         // A declaration list has no blocks or at-rules; braces would let a parser start a
         // declaration where the scanner does not expect one, so such a style is dropped.
         guard let stripped = CSSText.strippingComments(css).flatMap(CSSText.restrictingDisplay),
-              !CSSText.hasBlockSyntax(stripped) else { return nil }
+              !CSSText.hasBlockSyntax(stripped),
+              !CSSText.containsStartComment(stripped) else { return nil }
         let kept = CSSText.splitTopLevel(stripped, on: ";")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !canFetch($0, ignoring: []) }
@@ -1296,9 +1299,13 @@ nonisolated enum EmailHTMLSanitizer {
     /// `@import` rules are removed); nil when it must go entirely. The emitted text is checked
     /// again after rewriting, and may never contain `<` — rewriting used to be able to join
     /// `</sty` and `le>` into an end tag the check had not seen (security finding, 2026-11).
+    /// The emitted text also may never hold a comment opener: a `/*` that only forms after
+    /// stripping or neutralizing is whitespace to the browser and text to the scanner
+    /// (security finding, 2026-12).
     static func cleanStylesheet(_ css: String) -> String? {
         guard let stripped = CSSText.strippingComments(css),
-              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions).flatMap(CSSText.restrictingDisplay) else { return nil }
+              let neutralized = CSSText.neutralizingFetches(stripped, functions: fetchingFunctions).flatMap(CSSText.restrictingDisplay),
+              !CSSText.containsStartComment(neutralized) else { return nil }
         // `src:` and `behavior:` are harmless once every url() is `none` (`@font-face { src: none }`).
         return canFetch(neutralized, ignoring: ["src:", "behavior:"]) ? nil : neutralized
     }
@@ -1592,6 +1599,11 @@ nonisolated enum CSSText {
     /// `css` with comments removed (an unterminated comment runs to the end, as in browsers) and
     /// strings kept verbatim. Nil for a backslash anywhere or a string that does not close on
     /// its line.
+    ///
+    /// Each removal leaves a space in its place: deleting a comment could join a `/` before it
+    /// to a `*` after it into a new `/*`, which later passes and the browser would then
+    /// disagree about (security finding, 2026-12). Callers check the emitted text with
+    /// `containsStartComment` and drop the CSS if one remains.
     static func strippingComments(_ css: String) -> String? {
         let s = Array(css.unicodeScalars)
         var out = String.UnicodeScalarView()
@@ -1603,6 +1615,7 @@ nonisolated enum CSSText {
                 i += 2
                 while i < s.count, !(s[i] == "*" && i + 1 < s.count && s[i + 1] == "/") { i += 1 }
                 i = min(i + 2, s.count)
+                out.append(" ")
                 continue
             }
             if c == "\"" || c == "'" {
@@ -1630,6 +1643,20 @@ nonisolated enum CSSText {
     /// Values the `all` shorthand may keep. It sets `display` too: `all: inherit` copies a
     /// table part's display onto its child. The rest become `initial`.
     static let allowedAllValues: Set<String> = ["initial", "unset", "revert"]
+    /// True when a CSS tokenizer reads a `/*` that opens a comment in `css`, outside strings.
+    /// The emitted text must never hold one: later passes assume the text has no comments, and
+    /// a browser treats a comment as whitespace while the scanner reads through it.
+    static func containsStartComment(_ css: String) -> Bool {
+        let s = Array(css.unicodeScalars)
+        var i = 0
+        while i < s.count {
+            let c = s[i]
+            if c == "\"" || c == "'", let end = stringEnd(s, from: i) { i = end + 1; continue }
+            if c == "/", i + 1 < s.count, s[i + 1] == "*" { return true }
+            i += 1
+        }
+        return false
+    }
 
     /// `css` with every declaration that can set `display` restricted: `display` values outside
     /// `allowedDisplayValues` become `block` and `all` values outside `allowedAllValues` become
@@ -1641,6 +1668,12 @@ nonisolated enum CSSText {
     /// `{` cannot be judged (a selector such as `display:hover {`, or a nested block), so the
     /// result is nil and the caller drops the CSS. Input has no comments and no backslashes
     /// (`strippingComments` refuses them), so a property name cannot be escaped.
+    ///
+    /// Comments are treated the way a CSS tokenizer treats them, as whitespace, not as
+    /// declaration boundaries: `; /*c*/ display: table` is still a `display` declaration,
+    /// which the browser applies even though the previous non-space scalar is the comment's
+    /// `/` (security finding, 2026-12). A comment is emitted as a space and `previous` skips
+    /// it, so the declaration boundary before it survives.
     static func restrictingDisplay(_ css: String) -> String? {
         let s = Array(css.unicodeScalars)
         let restricted: [(name: [Unicode.Scalar], allowed: Set<String>, fallback: String)] = [
@@ -1655,16 +1688,24 @@ nonisolated enum CSSText {
             (c >= "A" && c <= "Z") ? Unicode.Scalar(c.value + 32)! : c
         }
         var out = String.UnicodeScalarView()
-        var previous: Unicode.Scalar?   // last non-space scalar outside strings
+        var previous: Unicode.Scalar?   // last non-space scalar outside strings and comments
         var i = 0
         scan: while i < s.count {
             let c = s[i]
+            if c == "/", i + 1 < s.count, s[i + 1] == "*" {
+                var j = i + 2
+                while j < s.count, !(s[j] == "*" && j + 1 < s.count && s[j + 1] == "/") { j += 1 }
+                out.append(" ")
+                i = min(j + 2, s.count)
+                continue
+            }
             if c == "\"" || c == "'", let end = stringEnd(s, from: i) {
                 out.append(contentsOf: s[i...end])
                 previous = c
                 i = end + 1
                 continue
             }
+            let space = isSpace(c)
             let startsDeclaration = previous == nil || previous == "{" || previous == ";" || previous == "}"
             if startsDeclaration {
                 for property in restricted {
@@ -1697,7 +1738,7 @@ nonisolated enum CSSText {
                 }
             }
             out.append(c)
-            if !isSpace(c) { previous = c }
+            if !space { previous = c }
             i += 1
         }
         return String(out)
@@ -1746,7 +1787,9 @@ nonisolated enum CSSText {
 
     /// Replaces each fetching function call (`url(…)`, `image-set(…)`, …) with `none` and
     /// removes `@import` rules, outside strings. Input has no comments. Nil when a function or
-    /// an `@import` is not closed.
+    /// an `@import` is not closed. A removed `@import` rule leaves a space, as in
+    /// `strippingComments`: deleting text without a separator could join the characters
+    /// around it into a new `/*` (security finding, 2026-12).
     static func neutralizingFetches(_ css: String, functions: Set<String>) -> String? {
         let s = Array(css.unicodeScalars)
         var out = String.UnicodeScalarView()
@@ -1761,6 +1804,7 @@ nonisolated enum CSSText {
             }
             if c == "@", lowercasedIdentifier(s, from: i + 1) == "import" {
                 guard let end = topLevelIndex(of: ";", in: s, from: i) else { return nil }
+                out.append(" ")
                 i = end + 1
                 continue
             }

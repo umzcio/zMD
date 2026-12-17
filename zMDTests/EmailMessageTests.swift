@@ -1346,6 +1346,9 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
 
     /// Every `display` or `all` declaration a CSS parser would read in `css`, as (property, value)
     /// with spaces removed. A declaration starts at the beginning or after `{`, `;` or `}`.
+    /// Comments are whitespace, as in a CSS tokenizer: a declaration after one is still read,
+    /// so a `display` value hidden behind a comment in sanitizer output fails here
+    /// (security finding, 2026-12).
     private func parsedDisplayDeclarations(_ css: String) -> [(String, String)] {
         var found: [(String, String)] = []
         let s = Array(css.lowercased().unicodeScalars)
@@ -1353,6 +1356,18 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
         var atStart = true
         while i < s.count {
             let c = s[i]
+            if c == "/", i + 1 < s.count, s[i + 1] == "*" {
+                var j = i + 2
+                while j < s.count, !(s[j] == "*" && j + 1 < s.count && s[j + 1] == "/") { j += 1 }
+                i = min(j + 2, s.count)
+                continue
+            }
+            if c == "\"" || c == "'" {
+                var j = i + 1
+                while j < s.count, s[j] != c { j += 1 }
+                i = min(j + 1, s.count)
+                continue
+            }
             if c == "{" || c == ";" || c == "}" { atStart = true; i += 1; continue }
             if CharacterSet.whitespacesAndNewlines.contains(c) { i += 1; continue }
             if atStart {
@@ -1453,6 +1468,51 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
         XCTAssertNil(CSSText.restrictingDisplay("display:hover { display: table }"))
         XCTAssertEqual(CSSText.restrictingDisplay("@media x{}display:table;a{all:inherit}"),
                        "@media x{}display:block;a{all:initial}")
+    }
+
+    func testStrippingCannotFormACommentThatHidesADisplayValue() {
+        // `; //*c*/` + `*j*/` used to strip to `; /*j*/ display: table`: the `/` before the
+        // removed comment joined the `*` after it into a comment the scanner read through and
+        // WebKit read as whitespace, so the `display: table` after it was applied
+        // unrestricted (security finding, 2026-12).
+        let styleInput = "color: red; //*c*/*j*/ display: table"
+        let sheetInput = "p{color:red} /@import x;*j*/ display: table"
+        for html in ["<p style=\"\(styleInput)\">x</p>", "<style>\(sheetInput)</style><p>x</p>"] {
+            let out = sanitize(html)
+            for css in emittedCSS(out) {
+                XCTAssertFalse(CSSText.containsStartComment(css), "\(css) in \(out)")
+                for (property, value) in parsedDisplayDeclarations(css) {
+                    XCTAssertTrue(property == "display" ? CSSText.allowedDisplayValues.contains(value)
+                                                        : CSSText.allowedAllValues.contains(value),
+                                  "\(property):\(value) in \(out)")
+                }
+            }
+        }
+    }
+
+    func testRestrictingDisplayReadsCommentsLikeATokenizer() {
+        // A comment is whitespace, not a declaration boundary: the declaration after one is
+        // still restricted, although the previous non-space scalar is the comment's `/`.
+        XCTAssertEqual(CSSText.restrictingDisplay("; /*c*/ display: table"), ";   display:block")
+        XCTAssertEqual(CSSText.restrictingDisplay("; /*c*/ all: inherit"), ";   all:initial")
+        XCTAssertEqual(CSSText.restrictingDisplay("a{display:flex}b{ /*c*/ display: table }"),
+                       "a{display:flex}b{   display:block}")
+        // A value that runs into a block still cannot be judged.
+        XCTAssertNil(CSSText.restrictingDisplay("; /*c*/ display: table {"))
+    }
+
+    func testStrippingAndImportRemovalLeaveSeparators() {
+        // Deleting text without a separator used to join a `/` before it to a `*` after it
+        // into a new `/*` (security finding, 2026-12).
+        XCTAssertEqual(CSSText.strippingComments("x//*c*/*y"), "x/ *y")
+        XCTAssertEqual(CSSText.strippingComments("/*a*/b"), " b")
+        XCTAssertEqual(CSSText.neutralizingFetches("a; /@import x;*b", functions: []), "a; / *b")
+    }
+
+    func testContainsStartCommentSkipsStrings() {
+        XCTAssertFalse(CSSText.containsStartComment("content:'/*' x:\"*/\""))
+        XCTAssertTrue(CSSText.containsStartComment("a /*b*/ c"))
+        XCTAssertFalse(CSSText.containsStartComment("a/b*c"))
     }
 
     func testTableStructureStaysLinear() {
