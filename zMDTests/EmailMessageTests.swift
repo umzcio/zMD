@@ -67,7 +67,7 @@ nonisolated final class EmailMessageTests: XCTestCase {
     Content-Disposition: inline; filename="logo.png"
     Content-Transfer-Encoding: base64
 
-    iVBORw0KGgo=
+    \(ImageFixture.png.file(ImageFixture.small).base64EncodedString())
     --outer
     Content-Type: application/pdf; name="Q3.pdf"
     Content-Disposition: attachment; filename*=utf-8''Q3%20report.pdf
@@ -98,7 +98,7 @@ nonisolated final class EmailMessageTests: XCTestCase {
         XCTAssertTrue(md.contains("- Q3 report.pdf ("), "attachment list")
         XCTAssertTrue(md.contains("*1 remote image not loaded.*"))
         XCTAssertFalse(md.contains("https://t.example/pixel.gif"), "tracking pixel URL must not survive")
-        XCTAssertTrue(md.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "cid resolved to a data URI")
+        XCTAssertTrue(md.contains("src=\"\(ImageFixture.pixels)\""), "cid resolved to a data URI")
         XCTAssertTrue(md.contains("<style>p{color:red}</style>"), "head styles carried into the block")
         XCTAssertFalse(md.contains("<html"), "only body contents are embedded")
         // The generated markdown must parse into the intended elements through the real pipeline.
@@ -374,7 +374,7 @@ nonisolated final class OutlookMessageTests: XCTestCase {
     private let filetime: UInt64 = (UInt64(1_790_856_000) + 11_644_473_600) * 10_000_000
 
     func testParsesHeadersRecipientsBodyAndAttachmentFromACompoundFile() throws {
-        let png = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3])
+        let png = ImageFixture.png.file(ImageFixture.small)
         let file = B.build(root: [
             B.properties(topLevel: true, int32: [0x3FDE: 1252], filetime: [0x0039: filetime]),
             B.unicode(0x0037, "Budget — final"),
@@ -524,7 +524,7 @@ nonisolated final class EmailReviewRegressionTests: XCTestCase {
     private func eml(_ s: String) -> Data { Data(s.replacingOccurrences(of: "\n", with: "\r\n").utf8) }
 
     func testDuplicateContentIDsDoNotTrap() {
-        let png = Data([0x89, 0x50, 0x4E, 0x47]).base64EncodedString()
+        let png = ImageFixture.png.file(ImageFixture.small).base64EncodedString()
         let m = EmailMessage.parse(eml("""
         From: a@example.com
         Subject: dup
@@ -700,8 +700,8 @@ nonisolated final class EmailSecurityTests: XCTestCase {
     func testSanitizerAllowlistDefeatsKnownRemoteLoadBypasses() {
         let cases = [
             "<lin<link>k rel=stylesheet href=http://evil.example/a.css>",
-            "<img src=\"data:image/png;base64,AA\" srcset=\"http://evil.example/s 2x\">",
-            "<picture><source srcset=\"http://evil.example/p\"><img src=\"data:image/png;base64,AA\"></picture>",
+            "<img src=\"\(ImageFixture.pixels)\" srcset=\"http://evil.example/s 2x\">",
+            "<picture><source srcset=\"http://evil.example/p\"><img src=\"\(ImageFixture.pixels)\"></picture>",
             "<input type=image src=\"http://evil.example/i\">",
             "<video poster=\"http://evil.example/v\"></video>",
             "<svg><image href=\"http://evil.example/svg\"/></svg>",
@@ -727,13 +727,14 @@ nonisolated final class EmailSecurityTests: XCTestCase {
     }
 
     func testInlineImageMimeTypeCannotInjectAttributes() {
-        let evil = EmailMessage.Attachment(filename: "a.png", mimeType: "image/png\" srcset=\"http://evil.example/x 1x", data: Data([1, 2, 3]), contentId: "x", isInline: true)
-        let svg = EmailMessage.Attachment(filename: "a.svg", mimeType: "image/svg+xml", data: Data([1]), contentId: "s", isInline: true)
-        let png = EmailMessage.Attachment(filename: "a.png", mimeType: "IMAGE/PNG", data: Data([1, 2, 3]), contentId: "g", isInline: true)
+        let pixels = ImageFixture.png.file(ImageFixture.small)
+        let evil = EmailMessage.Attachment(filename: "a.png", mimeType: "image/png\" srcset=\"http://evil.example/x 1x", data: pixels, contentId: "x", isInline: true)
+        let svg = EmailMessage.Attachment(filename: "a.svg", mimeType: "image/svg+xml", data: pixels, contentId: "s", isInline: true)
+        let png = EmailMessage.Attachment(filename: "a.png", mimeType: "IMAGE/PNG", data: pixels, contentId: "g", isInline: true)
         let out = sanitize("<img src=cid:x><img src=cid:s><img src=\"cid:g\" alt=\"logo\">", ["x": evil, "s": svg, "g": png]).html
         XCTAssertFalse(out.contains("srcset"), out)
         XCTAssertFalse(out.contains("svg"), out)
-        XCTAssertTrue(out.contains("<img src=\"data:image/png;base64,AQID\" alt=\"logo\">"), out)
+        XCTAssertTrue(out.contains("<img src=\"\(ImageFixture.pixels)\" alt=\"logo\">"), out)
     }
 
     func testSanitizerKeepsOnlySafeLinksAndAttributes() {
@@ -974,7 +975,9 @@ nonisolated final class EmailSecurityRescanTests: XCTestCase {
     }
 
     func testRepeatedCidReferencesStayWithinTheBudget() {
-        let part = EmailMessage.Attachment(filename: "a.png", mimeType: "image/png", data: Data(count: 300_000), contentId: "p", isInline: true)
+        let small = ImageFixture.png.file(ImageFixture.small)
+        let part = EmailMessage.Attachment(filename: "a.png", mimeType: "image/png", data: small + Data(count: 300_000 - small.count),
+                                           contentId: "p", isInline: true)
         let out = sanitize(String(repeating: "<img src=cid:p>", count: 20_000), ["p": part], budget: 1_000_000)
         XCTAssertEqual(out.components(separatedBy: "data:image/png").count - 1, 2, "two 400 KB encodings fit a 1 MB budget")
         XCTAssertLessThan(out.utf8.count, 1_100_000)
@@ -1024,7 +1027,7 @@ nonisolated final class EmailSecurityRound3Tests: XCTestCase {
         let out = sanitize(#"<table cellpadding="99999" cellspacing="4" width="100000" border="1"><tr>"# +
             #"<td rowspan="65534" colspan="1000">a</td><td colspan="3" width=" 50% " height="20px">b</td>"# +
             #"<td rowspan="0" colspan="x" height="1e9">c</td><td colspan="abc" colspan="50">d</td>"# +
-            #"</tr></table><img src="data:image/png;base64,AA" width="99999" height="12"><font size="+1">e</font>"#)
+            #"</tr></table><img src="\#(ImageFixture.pixels)" width="99999" height="12"><font size="+1">e</font>"#)
         for gone in ["65534", "1000", "99999", "100000", "rowspan=\"0\"", "colspan=\"x\"", "1e9", "abc", "colspan=\"50\""] {
             XCTAssertNil(out.range(of: gone, options: .literal), "\(gone) in \(out)")
         }
@@ -1223,7 +1226,7 @@ nonisolated final class EmailSecurityRound3Tests: XCTestCase {
     // MARK: Quotes in text nodes (find_01DsgdTZvxEQD9NT8bGo5MBc, part 2)
 
     func testTextNodesCarryNoLiteralQuotes() {
-        let out = sanitize(#"<p><img src="data:image/png;base64,AA" alt="x src=">" srcset=http://evil.example/a style=x "q"</p>"#)
+        let out = sanitize(#"<p><img src="\#(ImageFixture.pixels)" alt="x src=">" srcset=http://evil.example/a style=x "q"</p>"#)
         XCTAssertNil(out.range(of: "evil.example\"", options: .literal))
         // Every quote in the output is an attribute delimiter: outside tags there are none.
         var inTag = false
@@ -1238,38 +1241,73 @@ nonisolated final class EmailSecurityRound3Tests: XCTestCase {
 // MARK: - Security findings, fourth scan (Claude Security, zApps-v3 project, 2026-12-06)
 
 nonisolated final class EmailSecurityRound4Tests: XCTestCase {
-    /// Rows × widest row of every table, from the explicit structure of `html` (sanitizer output
-    /// is fully explicit: every element is closed). Fails the test when the structure has anything
-    /// an HTML parser would place differently: a cell outside a row, a row outside its table or
-    /// section, a table or other element directly in table context.
+    /// One `<table>` as WebKit allocates it: a grid per row group, each as many rows as its
+    /// rowspans reach (a rowspan is not cut at the end of its group) and as wide as the table.
+    private struct Grid {
+        private var columns = 0
+        private var declaredColumns = 0
+        private var finishedRows = 0            // of the row groups before this one
+        private var rows = 0
+        private var reach = 0
+        private var takenUntil: [Int: Int] = [:]   // column → the row where it is free again
+        private var column = 0
+
+        var slots: Int { (finishedRows + max(rows, reach)) * columns }
+
+        mutating func startGroup() {
+            finishedRows += max(rows, reach)
+            (rows, reach, column, takenUntil) = (0, 0, 0, [:])
+        }
+        mutating func startRow() { rows += 1; column = 0 }
+        mutating func addCell(colspan: Int, rowspan: Int) {
+            while let free = takenUntil[column], free > rows { column += 1 }
+            if rowspan > 1 { for c in column..<(column + colspan) { takenUntil[c] = rows + rowspan } }
+            column += colspan
+            columns = max(columns, column)
+            reach = max(reach, rows + rowspan - 1)
+        }
+        mutating func addColumns(_ span: Int) {
+            declaredColumns += span
+            columns = max(columns, declaredColumns)
+        }
+    }
+
+    /// Grid slots of every table in `html`, from its explicit structure (sanitizer output is
+    /// fully explicit: every element is closed). Row groups are counted separately, including the
+    /// implied one around rows written straight into the table, which any other table part ends.
+    /// Fails the test when the structure has anything an HTML parser would place differently: a
+    /// cell outside a row, a row outside its table or section, a table or other element directly
+    /// in table context.
     private func gridSlots(_ html: String, file: StaticString = #filePath, line: UInt = #line) -> Int {
         let contexts: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"]
+        let sections: Set<String> = ["tbody", "thead", "tfoot"]
         let voids: Set<String> = ["br", "col", "hr", "img", "wbr"]
         var stack: [String] = []
-        var tables: [(rows: Int, widest: Int, row: Int)] = []
+        var tables: [Grid] = []
         var total = 0
         var tokenizer = HTMLTokenizer(html)
         while let token = tokenizer.next() {
             switch token {
             case .startTag(let name, let attributes, _):
+                func span(_ key: String) -> Int { attributes.first { $0.name == key }.flatMap { Int($0.value) } ?? 1 }
                 let parent = stack.last ?? "body"
                 switch name {
                 case "td", "th":
                     XCTAssertEqual(parent, "tr", "cell outside a row", file: file, line: line)
-                    let span = attributes.first { $0.name == "colspan" }.flatMap { Int($0.value) } ?? 1
-                    tables[tables.count - 1].row += span
-                    tables[tables.count - 1].widest = max(tables[tables.count - 1].widest, tables[tables.count - 1].row)
+                    tables[tables.count - 1].addCell(colspan: span("colspan"), rowspan: span("rowspan"))
                 case "tr":
-                    XCTAssertTrue(["table", "tbody", "thead", "tfoot"].contains(parent), "row in \(parent)", file: file, line: line)
-                    tables[tables.count - 1].rows += 1
-                    tables[tables.count - 1].row = 0
+                    XCTAssertTrue(parent == "table" || sections.contains(parent), "row in \(parent)", file: file, line: line)
+                    tables[tables.count - 1].startRow()
                 case "tbody", "thead", "tfoot", "caption", "colgroup":
                     XCTAssertEqual(parent, "table", "\(name) in \(parent)", file: file, line: line)
+                    tables[tables.count - 1].startGroup()
+                    if name == "colgroup" { tables[tables.count - 1].addColumns(span("span")) }
                 case "table":
                     XCTAssertFalse(contexts.contains(parent) || parent == "caption", "table in \(parent)", file: file, line: line)
-                    tables.append((0, 0, 0))
+                    tables.append(Grid())
                 case "col":
-                    break
+                    if parent == "table" { tables[tables.count - 1].startGroup() }
+                    tables[tables.count - 1].addColumns(span("span"))
                 default:
                     XCTAssertFalse(contexts.contains(parent), "\(name) in \(parent)", file: file, line: line)
                 }
@@ -1277,7 +1315,8 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
             case .endTag(let name):
                 XCTAssertEqual(stack.last, name, "output is not explicitly balanced", file: file, line: line)
                 if !stack.isEmpty { stack.removeLast() }
-                if name == "table", let done = tables.popLast() { total += done.rows * done.widest }
+                if sections.contains(name) { tables[tables.count - 1].startGroup() }
+                if name == "table", let done = tables.popLast() { total += done.slots }
             default:
                 break
             }
@@ -1287,6 +1326,36 @@ nonisolated final class EmailSecurityRound4Tests: XCTestCase {
 
     private func sanitize(_ html: String) -> String {
         EmailHTMLSanitizer.sanitize(html, inlineParts: [:]).html
+    }
+
+    /// find_017QX94qqusY5rSgtVFBRuDP: a rowspan's reach was one maximum for the whole table, but
+    /// each row group is allocated its own, so many one-row groups cost up to `maxSpan` times
+    /// their charge.
+    func testRowspansAreChargedToEveryRowGroup() {
+        let wide = "<table><tr>" + String(repeating: "<td>c</td>", count: 50) + "</tr>"
+        let cell = "<td rowspan=50>x</td>"
+        let shapes = [
+            wide + String(repeating: "<tbody><tr>\(cell)</tr></tbody>", count: 4_000) + "</table>",
+            wide + String(repeating: "<thead><tr>\(cell)", count: 4_000) + "</table>",                  // sections end implicitly
+            wide + String(repeating: "<tfoot>\(cell)", count: 4_000) + "</table>",                      // implied rows
+            wide + String(repeating: "<tr>\(cell)</tr><tbody></tbody>", count: 4_000) + "</table>",     // implied sections
+            wide + String(repeating: "<tr>\(cell)</tr><col>", count: 45) + "</table>",
+            wide + String(repeating: "<tr>\(cell)</tr><caption>c</caption>", count: 4_000) + "</table>",
+            wide + String(repeating: "<tr>\(cell)</tr><colgroup></colgroup>", count: 45) + "</table>",
+            String(repeating: "<table><tr><td colspan=50 rowspan=50>x</td></tr></table>", count: 4_000),
+        ]
+        for (index, html) in shapes.enumerated() {
+            let out = sanitize(html)
+            XCTAssertLessThanOrEqual(gridSlots(out), EmailHTMLSanitizer.maxTableCells, "shape \(index)")
+            XCTAssertTrue(out.contains("rowspan=\"50\""), "spans within the budget are kept (shape \(index))")
+            XCTAssertTrue(out.contains(">x</td>"), "content is kept (shape \(index))")
+        }
+        // An ordinary report: a header, spanned groups, a footer. Nothing is given up.
+        let report = "<table><thead><tr><th>a</th><th>b</th></tr></thead>"
+            + String(repeating: "<tbody><tr><td rowspan=\"3\">g</td><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr></tbody>", count: 200)
+            + "<tfoot><tr><td colspan=\"2\">sum</td></tr></tfoot></table>"
+        XCTAssertEqual(sanitize(report), report)
+        XCTAssertEqual(gridSlots(report), (1 + 200 * 3 + 1) * 2)
     }
 
     func testImpliedRowsAndSectionsAreChargedToTheBudget() {

@@ -237,7 +237,7 @@ nonisolated final class MarkdownParser: Sendable {
     }
 
     /// group 1 = indent + list marker + "[", group 2 = the mark, group 3 = item text.
-    private static let taskLineRegex = try? NSRegularExpression(pattern: #"^([ \t]*(?:[-*+]|\d+\.)[ \t]+\[)([ xX])\][ \t]+(.*)$"#)
+    private static let taskLineRegex = try? NSRegularExpression(pattern: #"^([ \t]*(?:[-*+]|\d{1,9}\.)[ \t]+\[)([ xX])\][ \t]+(.*)$"#)
 
     private func parse(_ markdown: String, taskLines: inout [Int]) -> [Element] {
         var elements: [Element] = []
@@ -504,10 +504,23 @@ nonisolated final class MarkdownParser: Sendable {
 
     // MARK: - Helper Methods
 
+    /// The number shown for an ordered item: one more than the previous item at its level, or the
+    /// list's own start number for the first. Shared by the preview and print.
+    static func listNumber(after previous: Int?, start: Int?) -> Int {
+        guard let previous else { return start ?? 1 }
+        return previous == Int.max ? previous : previous + 1
+    }
+
+    /// The largest ordered-list number: CommonMark's nine digits. A longer number is not a list
+    /// marker, so the line is shown as the text it is, and every start number fits the 32-bit
+    /// values the export formats take (security finding, 2026-12: `Int.max` trapped the counter).
+    static let maxListNumber = 999_999_999
+    private static let orderedMarkerPattern = #"^\d{1,9}\.\s+"#
+
     func isListLine(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         return trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") ||
-               trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) != nil
+               trimmed.range(of: Self.orderedMarkerPattern, options: .regularExpression) != nil
     }
 
     func extractListItemText(_ line: String) -> (level: Int, text: String, isOrdered: Bool, startNumber: Int?) {
@@ -536,7 +549,7 @@ nonisolated final class MarkdownParser: Sendable {
         if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
             return (nestLevel, String(trimmed.dropFirst(2)), false, nil)
         }
-        if let match = trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
+        if let match = trimmed.range(of: Self.orderedMarkerPattern, options: .regularExpression) {
             // Capture the leading integer so renderers/exporters can preserve a list that starts
             // at e.g. `4.` instead of always renumbering from 1.
             let leading = String(trimmed[match]).prefix(while: { $0.isNumber })

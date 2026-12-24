@@ -1,6 +1,5 @@
 import AppKit
 import WebKit
-import CryptoKit
 
 /// No-op stub — replaces the debug-trace logging used to diagnose the headless-WebView
 /// requestAnimationFrame issue. Kept (vs deleted) so the call sites remain greppable; @inline
@@ -16,57 +15,68 @@ class WebRenderer: NSObject {
     private var katexWebView: WKWebView?
     private var mermaidReady = false
     private var katexReady = false
-    private var imageCache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
-        // Use the shared Cache constants — this cache previously hardcoded countLimit=100, the
-        // exact thrash value Cache.diagramCountLimit was raised to 2000 to fix.
-        cache.countLimit = Cache.diagramCountLimit
-        cache.totalCostLimit = Cache.diagramByteLimit
-        return cache
-    }()
 
-    /// Estimated in-memory byte cost of a rendered image, so the cache's totalCostLimit is
-    /// actually enforced (setObject without a cost leaves the byte cap inert). Counted in
-    /// pixels, not points: a 2x snapshot holds four times what its point size suggests.
-    private static func imageCost(_ image: NSImage) -> Int {
-        RenderBounds.byteCost(of: image)
+    nonisolated struct Math: Hashable {
+        let latex: String
+        let displayMode: Bool
+        /// Light glyphs for a dark background. Exports ask for dark ones: their page is white.
+        let isDark: Bool
     }
-    private var pendingMermaid: [(String, (NSImage?) -> Void)] = []
-    private var pendingKatex: [(String, Bool, Bool, (NSImage?) -> Void)] = []
 
-    // Render queues to prevent concurrent requests from overwriting completions
-    private var mermaidRenderQueue: [(code: String, key: String, completion: (NSImage?) -> Void)] = []
-    private var isMermaidRendering = false
-    private var katexRenderQueue: [(latex: String, displayMode: Bool, isDark: Bool, key: String, completion: (NSImage?) -> Void)] = []
-    private var isKatexRendering = false
+    /// Diagrams by their source. Each page renders one thing at a time, and a render that has
+    /// started runs to its end (or into the watchdog).
+    private(set) lazy var mermaid = ImageQueue<String>(maxRunning: 1, countLimit: Cache.diagramCountLimit,
+                                                       byteLimit: Cache.diagramByteLimit) { [weak self] code, done in
+        self?.renderMermaid(code, completion: done)
+        return nil
+    }
+    private(set) lazy var math = ImageQueue<Math>(maxRunning: 1, countLimit: Cache.diagramCountLimit,
+                                                  byteLimit: Cache.diagramByteLimit) { [weak self] math, done in
+        self?.renderMath(math, completion: done)
+        return nil
+    }
+
+    private typealias Completion = @MainActor (LoadedImage?) -> Void
+    /// The render that waits for its page to load.
+    private var waitingMermaid: (code: String, completion: Completion)?
+    private var waitingMath: (math: Math, completion: Completion)?
 
     private override init() {
         super.init()
     }
 
-    // MARK: - Cache
-
-    private func cacheKey(for input: String, prefix: String) -> String {
-        let hash = SHA256.hash(data: Data(input.utf8))
-        return prefix + hash.compactMap { String(format: "%02x", $0) }.joined()
-    }
-
     // MARK: - Mermaid
 
-    func renderMermaid(_ code: String, completion: @escaping (NSImage?) -> Void) {
-        let key = cacheKey(for: code, prefix: "mermaid-")
-        if let cached = imageCache.object(forKey: key as NSString) {
-            completion(cached)
-            return
-        }
-
-        if !mermaidReady {
-            pendingMermaid.append((code, completion))
+    private func renderMermaid(_ code: String, completion: @escaping Completion) {
+        guard mermaidReady, let webView = mermaidWebView else {
+            waitingMermaid = (code, completion)
             setupMermaidWebView()
             return
         }
 
-        executeMermaidRender(code: code, key: key, completion: completion)
+        // Document text reaches JavaScript as a JSON string literal, never hand-escaped into a
+        // template literal. The old `replacingOccurrences` escaping matched by grapheme, so a
+        // `${` followed by a combining mark stayed raw and opened a live substitution that ran
+        // attacker code in this web view (security finding, 2026-11).
+        guard let codeLiteral = Self.javaScriptStringLiteral(code) else { return completion(nil) }
+        let id = makeRenderID()
+        activeMermaid.start(id: id, callback: completion)
+        startWatchdog(for: .mermaid, id: id)
+
+        // L1: prefix with `void` so the statement result is `undefined`. renderMermaid is an async
+        // JS function; without `void`, the call evaluates to a Promise that WKWebView cannot
+        // serialize, so this completion fires with WKError 5 on EVERY render while the JS keeps
+        // running and posts its result later via the mermaidResult handler. That advanced the queue
+        // early, overwrote the active completion with the next item's closure, and delivered one
+        // diagram's PNG to the wrong item. With `void`, this completion only fires on a genuine
+        // JS error.
+        webView.evaluateJavaScript("void renderMermaid(\(id), \(codeLiteral))") { [weak self] _, error in
+            if error != nil {
+                // Genuine error: fail this request (only if it is still the active one). A late
+                // mermaidResult for it then carries a stale id.
+                self?.takeCompletion(for: .mermaid, id: id)?(nil)
+            }
+        }
     }
 
     private func setupMermaidWebView() {
@@ -96,7 +106,7 @@ class WebRenderer: NSObject {
             // fails to load — offline or SRI mismatch), and guard mermaid.initialize. Previously
             // a top-level `mermaid.initialize(...)` threw ReferenceError when the script failed,
             // aborting this block before postMessage, so mermaidReady never posted and the Swift
-            // pendingMermaid queue grew unbounded with "Rendering diagram..." stuck forever.
+            // side waited with "Rendering diagram..." stuck forever.
             // When mermaid is undefined, renderMermaid's await below throws and is caught, posting
             // an ERROR result so the queued item completes (as nil) instead of hanging.
             window.onload = function() {
@@ -171,11 +181,6 @@ class WebRenderer: NSObject {
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private func executeMermaidRender(code: String, key: String, completion: @escaping (NSImage?) -> Void) {
-        mermaidRenderQueue.append((code: code, key: key, completion: completion))
-        processNextMermaidRender()
-    }
-
     /// `text` as a JavaScript string literal (`"…"`), for splicing into `evaluateJavaScript`.
     /// JSON string syntax is a subset of JavaScript string syntax, and the serializer escapes
     /// per code unit — quotes, backslashes and control characters can never end the literal,
@@ -189,59 +194,8 @@ class WebRenderer: NSObject {
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029", options: .literal)
     }
 
-    private func processNextMermaidRender() {
-        guard !isMermaidRendering, !mermaidRenderQueue.isEmpty else { return }
-        guard let webView = mermaidWebView else {
-            // Drain queue with nil
-            let queue = mermaidRenderQueue
-            mermaidRenderQueue = []
-            queue.forEach { $0.completion(nil) }
-            return
-        }
-
-        isMermaidRendering = true
-        let item = mermaidRenderQueue.removeFirst()
-
-        // Document text reaches JavaScript as a JSON string literal, never hand-escaped into a
-        // template literal. The old `replacingOccurrences` escaping matched by grapheme, so a
-        // `${` followed by a combining mark stayed raw and opened a live substitution that ran
-        // attacker code in this web view (security finding, 2026-11).
-        guard let codeLiteral = Self.javaScriptStringLiteral(item.code) else {
-            item.completion(nil)
-            isMermaidRendering = false
-            processNextMermaidRender()
-            return
-        }
-
-        let id = makeRenderID()
-        activeMermaid.start(id: id) { [weak self] image in
-            if let image = image {
-                self?.imageCache.setObject(image, forKey: item.key as NSString, cost: Self.imageCost(image))
-            }
-            item.completion(image)
-            self?.isMermaidRendering = false
-            self?.processNextMermaidRender()
-        }
-        startWatchdog(for: .mermaid, id: id)
-
-        // L1: prefix with `void` so the statement result is `undefined`. renderMermaid is an async
-        // JS function; without `void`, the call evaluates to a Promise that WKWebView cannot
-        // serialize, so this completion fires with WKError 5 on EVERY render while the JS keeps
-        // running and posts its result later via the mermaidResult handler. That advanced the queue
-        // early, overwrote the active completion with the next item's closure, and delivered one
-        // diagram's PNG to the wrong item — poisoning the SHA256 image cache for the session. With
-        // `void`, this completion only fires on a genuine JS error.
-        webView.evaluateJavaScript("void renderMermaid(\(id), \(codeLiteral))") { [weak self] _, error in
-            if error != nil {
-                // Genuine error: fail this request (only if it is still the active one) and
-                // advance the queue. A late mermaidResult for it then carries a stale id.
-                self?.takeCompletion(for: .mermaid, id: id)?(nil)
-            }
-        }
-    }
-
     /// The request whose result the Mermaid page is expected to post next.
-    private var activeMermaid = ActiveRender<(NSImage?) -> Void>()
+    private var activeMermaid = ActiveRender<Completion>()
     private var lastRenderID = 0
 
     private func makeRenderID() -> Int {
@@ -255,8 +209,8 @@ class WebRenderer: NSObject {
     /// next queued item synchronously and stores that item's completion in the same slot, so
     /// clearing the slot afterwards (as this code used to) wiped it, and rendering stalled for
     /// the rest of the session.
-    private func takeCompletion(for pipeline: RenderPipeline, id: Int?) -> ((NSImage?) -> Void)? {
-        let taken: ((NSImage?) -> Void)?
+    private func takeCompletion(for pipeline: RenderPipeline, id: Int?) -> Completion? {
+        let taken: Completion?
         switch pipeline {
         case .mermaid: taken = activeMermaid.take(id: id)
         case .katex: taken = activeKatex.take(id: id)
@@ -268,9 +222,9 @@ class WebRenderer: NSObject {
     // MARK: - Render watchdog
 
     /// A render whose result never posts back (wedged content process, an img.onload that never
-    /// fires) previously left isMermaidRendering/isKatexRendering stuck true forever — every
-    /// subsequent render queued behind it and the session's diagrams/math were dead with no
-    /// error. The watchdog fails the active item after a generous timeout and advances the queue.
+    /// fires) previously blocked its page forever — every subsequent render queued behind it and
+    /// the session's diagrams/math were dead with no error. The watchdog fails the active item
+    /// after a generous timeout, which starts the next one.
     private static let renderWatchdogTimeout: TimeInterval = 15
 
     private enum RenderPipeline { case mermaid, katex }
@@ -297,9 +251,9 @@ class WebRenderer: NSObject {
         }
     }
 
-    /// Consuming the active completion fails the item, resets the isRendering flag, and
-    /// advances the queue. A late result for the timed-out item carries its own id, which is
-    /// no longer the active one, so it is dropped instead of completing the next item.
+    /// Consuming the active completion fails the item and advances the queue. A late result for
+    /// the timed-out item carries its own id, which is no longer the active one, so it is dropped
+    /// instead of completing the next item.
     private func watchdogFired(for pipeline: RenderPipeline, id: Int) {
         takeCompletion(for: pipeline, id: id)?(nil)
     }
@@ -316,68 +270,54 @@ class WebRenderer: NSObject {
     }
 
     /// The headless content process died (WebKit kills background/occluded processes under
-    /// memory pressure, and it can simply crash). Fail everything in flight VISIBLY and tear the
-    /// web view down — the next render request rebuilds it from scratch. Without this handler the
-    /// in-flight completion never ran and the pipeline hung for the rest of the session.
+    /// memory pressure, and it can simply crash). Tear the web view down and fail the render it
+    /// was working on VISIBLY; the next one in the queue loads the page again. Without this handler
+    /// the in-flight completion never ran and the pipeline hung for the rest of the session.
     fileprivate func handleWebContentProcessTermination(_ webView: WKWebView) {
+        // The completion starts the next render, so the old page has to be gone by then.
+        let interrupted: Completion?
         if webView === mermaidWebView {
-            cancelWatchdog(for: .mermaid)
             mermaidReady = false
-            mermaidWebView = nil   // must be nil BEFORE draining so processNext drains, not evaluates
-            let pending = pendingMermaid
-            pendingMermaid = []
-            pending.forEach { $0.1(nil) }
-            if let cb = takeCompletion(for: .mermaid, id: nil) {
-                cb(nil)            // resets isMermaidRendering, advances (and drains) the queue
-            } else {
-                processNextMermaidRender()
-            }
+            mermaidWebView = nil
+            interrupted = waitingMermaid?.completion ?? takeCompletion(for: .mermaid, id: nil)
+            waitingMermaid = nil
         } else if webView === katexWebView {
-            cancelWatchdog(for: .katex)
             katexReady = false
             katexWebView = nil
-            let pending = pendingKatex
-            pendingKatex = []
-            pending.forEach { $0.3(nil) }
-            if let cb = takeCompletion(for: .katex, id: nil) {
-                cb(nil)
-            } else {
-                processNextKatexRender()
-            }
+            interrupted = waitingMath?.completion ?? takeCompletion(for: .katex, id: nil)
+            waitingMath = nil
+        } else {
+            return
         }
+        interrupted?(nil)
     }
 
     // MARK: - KaTeX
 
-    func renderMath(_ latex: String, displayMode: Bool, forceLightTheme: Bool = false, completion: @escaping (NSImage?) -> Void) {
-        // Detect appearance at render time so dark-mode users get light-on-transparent math.
-        // Cache key includes appearance so flipping themes triggers a re-render rather than
-        // serving stale-color images. `forceLightTheme: true` is used by exports (PDF/RTF/print
-        // on a white page) — without it, dark-mode renders produce near-invisible glyphs in PDF.
-        let isDark = forceLightTheme
-            ? false
-            : NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let key = cacheKey(for: latex + (displayMode ? "-display" : "-inline") + (isDark ? "-dk" : "-lt"), prefix: "math-")
-        if let cached = imageCache.object(forKey: key as NSString) {
-            _zmdNoop("[WebRenderer] renderMath cache HIT for: \(latex)")
-            completion(cached)
-            return
-        }
-
-        if !katexReady {
-            _zmdNoop("[WebRenderer] renderMath QUEUED (KaTeX not ready) for: \(latex)")
-            pendingKatex.append((latex, displayMode, forceLightTheme, completion))
+    private func renderMath(_ math: Math, completion: @escaping Completion) {
+        guard katexReady, let webView = katexWebView else {
+            waitingMath = (math, completion)
             setupKatexWebView()
             return
         }
+        guard let latexLiteral = Self.javaScriptStringLiteral(math.latex) else { return completion(nil) }
+        let id = makeRenderID()
+        activeKatex.start(id: id, callback: completion)
+        startWatchdog(for: .katex, id: id)
 
-        _zmdNoop("[WebRenderer] renderMath EXECUTING for: \(latex)")
-        executeKatexRender(latex: latex, displayMode: displayMode, isDark: isDark, key: key, completion: completion)
+        // Pass the isDark flag through to JS so the rendered glyph color matches the user's
+        // current appearance. Light text on dark themes (and vice versa) — the WebView is
+        // transparent so the text-color in the snapshot is what actually shows over the
+        // surrounding NSTextView.
+        webView.evaluateJavaScript("void renderMath(\(id), \(latexLiteral), \(math.displayMode), \(math.isDark))") { [weak self] _, error in
+            if error != nil {
+                self?.takeCompletion(for: .katex, id: id)?(nil)
+            }
+        }
     }
 
     private func setupKatexWebView() {
         guard katexWebView == nil else { return }
-        _zmdNoop("[WebRenderer] setupKatexWebView called")
 
         let config = WKWebViewConfiguration()
         let userContentController = WKUserContentController()
@@ -466,62 +406,15 @@ class WebRenderer: NSObject {
         }
     }
 
-    private func executeKatexRender(latex: String, displayMode: Bool, isDark: Bool, key: String, completion: @escaping (NSImage?) -> Void) {
-        katexRenderQueue.append((latex: latex, displayMode: displayMode, isDark: isDark, key: key, completion: completion))
-        processNextKatexRender()
-    }
-
-    private func processNextKatexRender() {
-        guard !isKatexRendering, !katexRenderQueue.isEmpty else { return }
-        guard let webView = katexWebView else {
-            let queue = katexRenderQueue
-            katexRenderQueue = []
-            queue.forEach { $0.completion(nil) }
-            return
-        }
-
-        isKatexRendering = true
-        let item = katexRenderQueue.removeFirst()
-
-        guard let latexLiteral = Self.javaScriptStringLiteral(item.latex) else {
-            item.completion(nil)
-            isKatexRendering = false
-            processNextKatexRender()
-            return
-        }
-
-        let id = makeRenderID()
-        activeKatex.start(id: id) { [weak self] image in
-            if let image = image {
-                self?.imageCache.setObject(image, forKey: item.key as NSString, cost: Self.imageCost(image))
-            }
-            item.completion(image)
-            self?.isKatexRendering = false
-            self?.processNextKatexRender()
-        }
-        startWatchdog(for: .katex, id: id)
-
-        // Pass the isDark flag through to JS so the rendered glyph color matches the user's
-        // current appearance. Light text on dark themes (and vice versa) — the WebView is
-        // transparent so the text-color in the snapshot is what actually shows over the
-        // surrounding NSTextView.
-        webView.evaluateJavaScript("void renderMath(\(id), \(latexLiteral), \(item.displayMode), \(item.isDark))") { [weak self] _, error in
-            if error != nil {
-                self?.takeCompletion(for: .katex, id: id)?(nil)
-            }
-        }
-    }
-
     /// The request whose result the KaTeX page is expected to post next.
-    private var activeKatex = ActiveRender<(NSImage?) -> Void>()
+    private var activeKatex = ActiveRender<Completion>()
 
     // MARK: - Base64 Decode Helper
 
-    private func imageFromBase64DataURL(_ dataURL: String) -> NSImage? {
+    private func imageFromBase64DataURL(_ dataURL: String) -> LoadedImage? {
         guard dataURL.hasPrefix("data:image/png;base64,") else { return nil }
         let base64 = String(dataURL.dropFirst("data:image/png;base64,".count))
-        guard let data = Data(base64Encoded: base64) else { return nil }
-        return NSImage(data: data)
+        return Data(base64Encoded: base64).flatMap { DocumentImage($0)?.loaded() }
     }
 }
 
@@ -540,30 +433,20 @@ extension WebRenderer: WKScriptMessageHandler {
         switch name {
         case "mermaidReady":
             mermaidReady = true
-            // Process pending renders
-            let pending = pendingMermaid
-            pendingMermaid = []
-            for (code, completion) in pending {
-                renderMermaid(code, completion: completion)
-            }
+            guard let waiting = waitingMermaid else { return }
+            waitingMermaid = nil
+            renderMermaid(waiting.code, completion: waiting.completion)
 
         case "mermaidResult":
             guard let message = RenderMessage.decode(bodyString), activeMermaid.id == message.id else { return }
-            var image: NSImage?
-            if message.error == nil, let data = message.data, let decoded = imageFromBase64DataURL(data),
-               RenderBounds.acceptsBitmap(decoded) {
-                image = decoded
-            }
+            let image = message.error == nil ? message.data.flatMap(imageFromBase64DataURL) : nil
             takeCompletion(for: .mermaid, id: message.id)?(image)
 
         case "katexReady":
-            _zmdNoop("[WebRenderer] katexReady — flushing \(pendingKatex.count) pending render(s)")
             katexReady = true
-            let pending = pendingKatex
-            pendingKatex = []
-            for (latex, displayMode, forceLightTheme, completion) in pending {
-                renderMath(latex, displayMode: displayMode, forceLightTheme: forceLightTheme, completion: completion)
-            }
+            guard let waiting = waitingMath else { return }
+            waitingMath = nil
+            renderMath(waiting.math, completion: waiting.completion)
 
         case "katexResult":
             guard let message = RenderMessage.decode(bodyString), activeKatex.id == message.id else { return }
@@ -580,7 +463,9 @@ extension WebRenderer: WKScriptMessageHandler {
             snapshotConfig.rect = rect
             let id = message.id
             webView.takeSnapshot(with: snapshotConfig) { [weak self] image, _ in
-                let accepted = image.flatMap { RenderBounds.acceptsBitmap($0) ? $0 : nil }
+                let accepted = image.flatMap {
+                    RenderBounds.acceptsBitmap($0) ? LoadedImage(image: $0, bytes: RenderBounds.byteCost(of: $0)) : nil
+                }
                 self?.takeCompletion(for: .katex, id: id)?(accepted)
             }
 
@@ -610,12 +495,6 @@ extension WebRenderer: WKNavigationDelegate {
             self.handleWebContentProcessTermination(webView)
         }
     }
-}
-
-// MARK: - Notification
-
-extension Notification.Name {
-    static let diagramRendered = Notification.Name("diagramRendered")
 }
 
 // MARK: - Render bookkeeping (pure, unit-tested)
@@ -673,10 +552,6 @@ nonisolated enum RenderBounds {
     static let maxCanvasDimension: Double = 8192
     static let maxCanvasArea: Double = 4096 * 4096
     static let minCanvasScale = 0.1
-    /// Any decoded result bitmap, in pixels. A 2x snapshot of the largest rect, or the largest
-    /// Mermaid canvas, is about 4096 x 4096 pixels; this leaves room for a 3x display.
-    static let maxBitmapDimension = 8192 + 2
-    static let maxBitmapArea = 4096 * 4096 * 2
 
     /// The snapshot rect for a KaTeX layout, or nil when it is empty, not finite, or too large.
     static func snapshotRect(x: Double, y: Double, width: Double, height: Double) -> CGRect? {
@@ -687,10 +562,9 @@ nonisolated enum RenderBounds {
         return CGRect(x: x, y: y, width: width + 1, height: height)
     }
 
+    /// Any decoded result bitmap, in pixels: the limit every image file has to meet too.
     static func acceptsBitmap(pixelsWide: Int, pixelsHigh: Int) -> Bool {
-        guard pixelsWide > 0, pixelsHigh > 0,
-              pixelsWide <= maxBitmapDimension, pixelsHigh <= maxBitmapDimension else { return false }
-        return pixelsWide * pixelsHigh <= maxBitmapArea
+        ImageLimits.acceptsBitmap(pixelsWide: pixelsWide, pixelsHigh: pixelsHigh)
     }
 
     /// Bytes `image` occupies decoded: the largest representation's pixels x 4, or, when no

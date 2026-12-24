@@ -11,6 +11,8 @@ class FileWatcher {
 
     /// Whether to ignore the next change (used after we reload the file)
     var ignoreNextChange = false
+    /// Set once the delegate knows there is no file to watch, so it is told only once.
+    private var reportedUnavailable = false
 
     init(url: URL) {
         self.url = url
@@ -30,12 +32,12 @@ class FileWatcher {
     func startWatching() {
         guard fileDescriptor == -1 else { return }
 
-        fileDescriptor = open(url.path, O_EVTONLY)
-        guard fileDescriptor != -1 else {
-            return
-        }
-
-        let watchedFileDescriptor = fileDescriptor
+        // This runs on the main thread, and again whenever the file is replaced, so it must not
+        // wait on whatever is at the path now: a FIFO renamed over an open document used to hang
+        // the app here (security finding, 2026-12).
+        guard let watchedFileDescriptor = try? RegularFile.openDescriptor(url, O_EVTONLY).descriptor else { return }
+        fileDescriptor = watchedFileDescriptor
+        reportedUnavailable = false
         dispatchSource = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: watchedFileDescriptor,
             eventMask: [.write, .delete, .rename, .attrib],
@@ -82,9 +84,9 @@ class FileWatcher {
 
         lastModificationDate = currentModDate
 
-        // Check if file still exists
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            delegate?.fileWatcher(self, fileWasDeleted: url)
+        // Check if the file still exists. Something else in its place is not the document either.
+        guard RegularFile.exists(at: url) else {
+            reportUnavailable()
             return
         }
 
@@ -98,12 +100,18 @@ class FileWatcher {
     }
 
     private func restartIfFileExists() {
-        // L10: skip the upfront fileExists check — it's TOCTOU racy. The file could be removed
-        // in the gap between exists-check and `open()`, leaving the watcher silently dead with
-        // no error path. startWatching() already handles the missing-file case (open returns -1
-        // and the function bails); just call it directly so any other error gets bubbled.
+        // L10: skip the upfront fileExists check — it's TOCTOU racy. startWatching() decides on
+        // the descriptor it opened; when there is no file to watch, say so instead of leaving
+        // the watcher silently dead.
         stopWatching()
         startWatching()
+        if fileDescriptor == -1 { reportUnavailable() }
+    }
+
+    private func reportUnavailable() {
+        guard !reportedUnavailable else { return }
+        reportedUnavailable = true
+        delegate?.fileWatcher(self, fileWasDeleted: url)
     }
 
     /// L4: True if the file's modification date now differs from the one this watcher last

@@ -314,36 +314,45 @@ class EditorTextView: NSTextView {
 
         let trimmedLine = currentLine.trimmingCharacters(in: .whitespaces)
 
+        // What Return does on a list line. "Cannot continue" is separate from "empty item": the
+        // two used to share `nil`, and a number too large for Int deleted the user's line.
+        enum Continuation {
+            case marker(String)
+            case endList
+            case plainNewline
+        }
+
         // Check for list patterns
-        let listPatterns: [(pattern: String, continuation: (String) -> String?)] = [
+        let listPatterns: [(pattern: String, continuation: (String) -> Continuation)] = [
             // Task list: - [ ] or - [x]
-            (#"^- \[[ xX]\] (.+)$"#, { _ in "- [ ] " }),
+            (#"^- \[[ xX]\] (.+)$"#, { _ in .marker("- [ ] ") }),
             // Unordered list: - or * or +
             (#"^([-*+]) (.+)$"#, { match in
                 let marker = String(match.dropFirst().prefix(1))
-                return "\(marker) "
+                return .marker("\(marker) ")
             }),
-            // Ordered list: 1.
+            // Ordered list: 1. — unless the number cannot be read (digits outside ASCII), or the
+            // next one would be too long to be a list marker.
             (#"^(\d+)\. (.+)$"#, { match in
-                if let num = Int(match.prefix(while: { $0.isNumber })) {
-                    return "\(num + 1). "
-                }
-                return nil
+                guard let number = Int(match.prefix(while: { $0.isNumber })),
+                      number < MarkdownParser.maxListNumber else { return .plainNewline }
+                return .marker("\(number + 1). ")
             }),
             // Empty list item (just marker, no content) — stop the list.
             // Patterns use `\s*$` so they match against `trimmedLine` (which has had whitespace
             // stripped); the previous `^[-*+] $` form required a literal trailing space and
             // never matched once trimmingCharacters had stripped it. Result: pressing Enter on
             // an empty bullet did nothing; the bullet was preserved forever.
-            (#"^[-*+]\s*$"#, { _ in nil }),
-            (#"^- \[[ xX]\]\s*$"#, { _ in nil }),
-            (#"^\d+\.\s*$"#, { _ in nil }),
+            (#"^[-*+]\s*$"#, { _ in .endList }),
+            (#"^- \[[ xX]\]\s*$"#, { _ in .endList }),
+            (#"^\d+\.\s*$"#, { _ in .endList }),
         ]
 
-        for (pattern, continuation) in listPatterns {
+        patterns: for (pattern, continuation) in listPatterns {
             if let regex = try? NSRegularExpression(pattern: pattern),
                regex.firstMatch(in: trimmedLine, range: NSRange(location: 0, length: (trimmedLine as NSString).length)) != nil {
-                if let cont = continuation(trimmedLine) {
+                switch continuation(trimmedLine) {
+                case .marker(let cont):
                     // Wrap the newline + continuation prefix as a single undo step so that Cmd+Z
                     // reverts both together instead of leaving a stray bullet behind.
                     undoManager?.beginUndoGrouping()
@@ -352,7 +361,9 @@ class EditorTextView: NSTextView {
                     insertText(indent + cont, replacementRange: selectedRange())
                     undoManager?.endUndoGrouping()
                     return
-                } else {
+                case .plainNewline:
+                    break patterns
+                case .endList:
                     // Empty list item — delete it and just insert newline
                     let deleteRange = NSRange(location: lineRange.location, length: lineRange.length)
                     if shouldChangeText(in: deleteRange, replacementString: "\n") {

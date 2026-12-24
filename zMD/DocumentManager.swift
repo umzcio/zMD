@@ -67,18 +67,6 @@ class DocumentManager: ObservableObject {
     @Published var currentCursorLine: Int = 1
     @Published var currentCursorColumn: Int = 1
 
-    // Bumped by MarkdownTextView.Coordinator after the diagram-render coalesce timer fires,
-    // keyed by the document whose diagram/math just rendered. Forces SwiftUI to re-evaluate
-    // the view body so updateNSView runs and rebuilds the attributed string from cache (now
-    // containing the rendered Mermaid/KaTeX images). Without this, math/diagrams stay as the
-    // purple placeholder text on static docs.
-    // Per-document (Plan 003): was previously a single shared Int. The coordinator-side
-    // notification handler now filters by document id before this is ever touched, so only
-    // the originating document's entry is bumped; other open panes' coordinators return early
-    // and never reach this. Entries are not removed when a document closes — the map holds
-    // one small Int per document ever opened this session, which is negligible.
-    @Published var diagramRenderTicks: [UUID: Int] = [:]
-
     // Scroll sync in split mode
     @Published var isScrollSyncEnabled: Bool = true
     @Published var scrollSyncSourcePercent: CGFloat = 0
@@ -157,6 +145,9 @@ class DocumentManager: ObservableObject {
     /// File extensions opened as email rather than markdown: .eml (RFC 5322 / MIME) and
     /// .msg (Outlook compound file).
     nonisolated static let emailExtensions: Set<String> = ["eml", "msg"]
+
+    /// Largest file opened as a document. A sparse file of any size costs its sender nothing.
+    nonisolated static let maxDocumentBytes = 256 * 1024 * 1024
 
     /// Decode a file into displayable markdown plus its kind. Emails are parsed as MIME and
     /// rendered to markdown (EmailMessage.markdownRepresentation); everything else is text.
@@ -278,18 +269,17 @@ class DocumentManager: ObservableObject {
             return
         }
 
-        // Only regular files: reading a FIFO or device named *.md blocks forever on open(2), on
-        // the main thread (security finding, 2026-12). The folder tree already lists none.
-        guard FolderSearch.isRegularFile(url) else {
-            alertManager.showFileLoadError(url: url, error: POSIXError(.EFTYPE))
-            return
-        }
-
         do {
-            let data = try Data(contentsOf: url)
+            // Where the path leads is settled before the read, and the bytes come from there, so
+            // the file a save goes back to is always the one that was opened.
+            let destination = try FileDestination(following: url)
+            // Only regular files, checked on the descriptor that is read: a FIFO or device named
+            // *.md would block or never end, on the main thread (security findings, 2026-12).
+            let data = try RegularFile.read(destination.url, maxBytes: Self.maxDocumentBytes)
             let (fileContent, encoding, kind) = decodeDocumentData(data, url: url)
 
             var document = MarkdownDocument(url: url, content: fileContent)
+            document.destination = destination
             document.kind = kind
             document.detectedEncoding = encoding
             document.bookmarkData = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -322,7 +312,7 @@ class DocumentManager: ObservableObject {
     }
 
     func reloadDocument(_ document: MarkdownDocument) {
-        guard FolderSearch.isRegularFile(document.url), let data = try? Data(contentsOf: document.url) else {
+        guard let data = try? RegularFile.read(document.url, maxBytes: Self.maxDocumentBytes) else {
             alertManager.showFileLoadError(url: document.url, error: NSError(domain: "DocumentManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to read file"]))
             return
         }
@@ -580,7 +570,7 @@ class DocumentManager: ObservableObject {
                     guard self.openDocuments.contains(where: { $0.id == documentId }) else { return }
                     // Skip auto-save if an external write arrived during the debounce.
                     if self.fileWatchers[documentId]?.hasPendingExternalChange() == true { return }
-                    self.saveDocument(id: documentId)
+                    self.saveDocument(id: documentId, isAutoSave: true, completion: nil)
                 }
             }
         }
@@ -590,7 +580,7 @@ class DocumentManager: ObservableObject {
         saveDocument(id: id, completion: nil)
     }
 
-    private func saveDocument(id: UUID, completion: ((Bool) -> Void)?) {
+    private func saveDocument(id: UUID, isAutoSave: Bool = false, completion: ((Bool) -> Void)?) {
         guard let index = openDocuments.firstIndex(where: { $0.id == id }) else {
             completion?(false)
             return
@@ -610,38 +600,7 @@ class DocumentManager: ObservableObject {
 
         // Untitled documents need a save dialog first
         if document.isUntitled {
-            let savePanel = NSSavePanel()
-            savePanel.allowedContentTypes = [UTType(filenameExtension: "md")].compactMap { $0 }
-            savePanel.nameFieldStringValue = document.url.lastPathComponent
-            savePanel.begin { [weak self] response in
-                guard let self = self else { return }
-                guard response == .OK, let newURL = savePanel.url else {
-                    // User cancelled — surface a toast so they don't think Cmd+S succeeded.
-                    ToastManager.shared.show("Save cancelled — changes still unsaved", style: .warning)
-                    completion?(false)
-                    return
-                }
-                guard let idx = self.openDocuments.firstIndex(where: { $0.id == id }) else {
-                    completion?(false)
-                    return
-                }
-                do {
-                    let enc = DocumentManager.encoding(for: self.openDocuments[idx].detectedEncoding)
-                    try self.openDocuments[idx].content.write(to: newURL, atomically: true, encoding: enc)
-                    self.openDocuments[idx].url = newURL
-                    self.openDocuments[idx].isUntitled = false
-                    self.openDocuments[idx].isDirty = false
-                    self.openDocuments[idx].bookmarkData = try? newURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-                    FolderManager.shared.noteSelfWrite(at: newURL)
-                    self.startWatchingFile(for: self.openDocuments[idx])
-                    self.addToRecentFiles(url: newURL)
-                    ToastManager.shared.show("File saved", style: .success)
-                    completion?(true)
-                } catch {
-                    self.alertManager.showFileSaveError(url: newURL, error: error)
-                    completion?(false)
-                }
-            }
+            saveWithPanel(id: id, completion: completion)
             return
         }
 
@@ -662,84 +621,114 @@ class DocumentManager: ObservableObject {
             }
         }
 
-        let saveEncoding = DocumentManager.encoding(for: document.detectedEncoding)
-
         do {
-            try document.content.write(to: resolvedURL, atomically: true, encoding: saveEncoding)
-            if accessGranted { resolvedURL.stopAccessingSecurityScopedResource() }
-            openDocuments[index].isDirty = false
+            defer { if accessGranted { resolvedURL.stopAccessingSecurityScopedResource() } }
+            // The document's file is the one it was opened from. If its path leads somewhere else
+            // now (the file was moved, or a link took its place), the file there is not replaced
+            // unless the user says so, knowing its real path (security finding, 2026-12).
+            let destination = try FileDestination(following: resolvedURL)
+            guard destination == document.destination else {
+                if isAutoSave {
+                    ToastManager.shared.show("Not auto-saved — “\(document.name)” now leads to \(destination.path)", style: .warning)
+                    completion?(false)
+                    return
+                }
+                switch alertManager.showRedirectedSaveDialog(fileName: document.name, target: destination.path) {
+                case .saveAs: saveWithPanel(id: id, completion: completion)
+                case .replace: save(id: id, to: destination.url, completion: completion)
+                case .cancel: completion?(false)
+                }
+                return
+            }
+            let encoding = try Self.write(document, to: destination)
 
             // Suppress the self-write echo from per-file watcher and folder DirectoryWatcher.
             fileWatchers[id]?.ignoreNextChange = true
             FolderManager.shared.noteSelfWrite(at: resolvedURL)
-
-            ToastManager.shared.show("File saved", style: .success)
+            finishSave(at: index, encoding: encoding)
             completion?(true)
         } catch {
-            // L2: A document read via a non-UTF-8 fallback (CP1252 / Mac Roman / ISO-8859-1)
-            // keeps that encoding for saving. A character the user typed that the encoding cannot
-            // represent (emoji, CJK, math symbols) makes write throw
-            // NSFileWriteInapplicableStringEncodingError. The NSSavePanel fallback below retries
-            // with the SAME encoding and fails identically forever, trapping the user — and with
-            // auto-save on it pops an unprompted, always-failing save panel mid-typing. Detect that
-            // specific error and convert to UTF-8 instead.
-            if (error as NSError).code == NSFileWriteInapplicableStringEncodingError {
-                do {
-                    try document.content.write(to: resolvedURL, atomically: true, encoding: .utf8)
-                    if accessGranted { resolvedURL.stopAccessingSecurityScopedResource() }
-                    openDocuments[index].detectedEncoding = "UTF-8"
-                    openDocuments[index].isDirty = false
-                    fileWatchers[id]?.ignoreNextChange = true
-                    FolderManager.shared.noteSelfWrite(at: resolvedURL)
-                    ToastManager.shared.show("Saved as UTF-8 — the original encoding couldn't store the new characters", style: .success)
-                    completion?(true)
-                } catch {
-                    if accessGranted { resolvedURL.stopAccessingSecurityScopedResource() }
-                    self.alertManager.showFileSaveError(url: resolvedURL, error: error)
-                    completion?(false)
-                }
+            // Fall back to NSSavePanel (gets its own sandbox access).
+            saveWithPanel(id: id, completion: completion)
+        }
+    }
+
+    /// Writes the document's text to `destination` in the encoding it was read with, or in UTF-8
+    /// when that cannot store it. Returns the name of the encoding used.
+    ///
+    /// L2: a document read via a non-UTF-8 fallback (CP1252 / Mac Roman / ISO-8859-1) keeps that
+    /// encoding for saving. A character it cannot represent (emoji, CJK, math symbols) used to
+    /// fail every save, and with auto-save on it popped a save panel mid-typing.
+    private static func write(_ document: MarkdownDocument, to destination: FileDestination) throws -> String {
+        func write(_ encoding: String.Encoding) throws {
+            try destination.replace { try document.content.write(to: $0, atomically: false, encoding: encoding) }
+        }
+        do {
+            try write(encoding(for: document.detectedEncoding))
+            return document.detectedEncoding
+        } catch let error as CocoaError where error.code == .fileWriteInapplicableStringEncoding {
+            try write(.utf8)
+            return "UTF-8"
+        }
+    }
+
+    private func finishSave(at index: Int, encoding: String) {
+        let converted = encoding != openDocuments[index].detectedEncoding
+        openDocuments[index].detectedEncoding = encoding
+        openDocuments[index].isDirty = false
+        ToastManager.shared.show(converted ? "Saved as UTF-8 — the original encoding couldn't store the new characters" : "File saved", style: .success)
+    }
+
+    /// Asks where to save the document, then saves it there.
+    private func saveWithPanel(id: UUID, completion: ((Bool) -> Void)?) {
+        guard let document = openDocuments.first(where: { $0.id == id }) else {
+            completion?(false)
+            return
+        }
+        let savePanel = NSSavePanel()
+        savePanel.nameFieldStringValue = document.url.lastPathComponent
+        if document.isUntitled {
+            savePanel.allowedContentTypes = [UTType(filenameExtension: "md")].compactMap { $0 }
+        } else {
+            savePanel.directoryURL = document.url.deletingLastPathComponent()
+        }
+        alertManager.runSavePanel(savePanel) { [weak self] newURL in
+            guard let self = self else { return }
+            guard let newURL else {
+                // User cancelled — surface a toast so they don't think Cmd+S succeeded.
+                ToastManager.shared.show("Save cancelled — changes still unsaved", style: .warning)
+                completion?(false)
                 return
             }
+            self.save(id: id, to: newURL, completion: completion)
+        }
+    }
 
-            // Release security scope before falling back to NSSavePanel
-            if accessGranted { resolvedURL.stopAccessingSecurityScopedResource() }
-
-            // Fall back to NSSavePanel (gets its own sandbox access).
-            let savePanel = NSSavePanel()
-            savePanel.nameFieldStringValue = document.url.lastPathComponent
-            savePanel.directoryURL = document.url.deletingLastPathComponent()
-            // We re-resolve the document index by id at completion time because the user can
-            // close other tabs while the panel is up, shifting `index`. Previously the captured
-            // `index` could point to the wrong row (or be out of bounds → crash).
-            savePanel.begin { [weak self] response in
-                guard let self = self else { return }
-                guard response == .OK, let newURL = savePanel.url else {
-                    ToastManager.shared.show("Save cancelled — changes still unsaved", style: .warning)
-                    completion?(false)
-                    return
-                }
-                guard let idx = self.openDocuments.firstIndex(where: { $0.id == id }) else {
-                    completion?(false)
-                    return
-                }
-                do {
-                    // Write the LIVE content at completion time, not a snapshot captured before
-                    // the panel opened — edits typed while the panel was up were previously never
-                    // written, yet isDirty was cleared, so quitting right after silently lost
-                    // them. (The untitled-save path already did this correctly.)
-                    try self.openDocuments[idx].content.write(to: newURL, atomically: true, encoding: saveEncoding)
-                    self.openDocuments[idx].isDirty = false
-                    self.openDocuments[idx].url = newURL
-                    self.openDocuments[idx].bookmarkData = try? newURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-                    self.fileWatchers[id]?.ignoreNextChange = true
-                    FolderManager.shared.noteSelfWrite(at: newURL)
-                    ToastManager.shared.show("File saved", style: .success)
-                    completion?(true)
-                } catch {
-                    self.alertManager.showFileSaveError(url: newURL, error: error)
-                    completion?(false)
-                }
-            }
+    /// Saves the document to a file the user chose, which is the document's file from then on.
+    private func save(id: UUID, to newURL: URL, completion: ((Bool) -> Void)?) {
+        // The document is looked up only now, by id, and its live text is written: while a panel
+        // is up, other tabs can close (shifting indexes) and the text can change. A snapshot
+        // taken before the panel opened once lost those edits.
+        guard let index = openDocuments.firstIndex(where: { $0.id == id }) else {
+            completion?(false)
+            return
+        }
+        do {
+            let destination = try FileDestination(entry: newURL)
+            let encoding = try Self.write(openDocuments[index], to: destination)
+            stopWatchingFile(for: openDocuments[index])
+            openDocuments[index].url = newURL
+            openDocuments[index].destination = destination
+            openDocuments[index].isUntitled = false
+            openDocuments[index].bookmarkData = try? newURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+            FolderManager.shared.noteSelfWrite(at: newURL)
+            startWatchingFile(for: openDocuments[index])
+            addToRecentFiles(url: newURL)
+            finishSave(at: index, encoding: encoding)
+            completion?(true)
+        } catch {
+            alertManager.showFileSaveError(url: newURL, error: error)
+            completion?(false)
         }
     }
 
@@ -799,7 +788,7 @@ class DocumentManager: ObservableObject {
         }
     }
 
-    private func closeDocumentWithoutPrompt(id documentId: UUID) {
+    func closeDocumentWithoutPrompt(id documentId: UUID) {
         if let index = openDocuments.firstIndex(where: { $0.id == documentId }) {
             let document = openDocuments[index]
 
@@ -981,17 +970,22 @@ class DocumentManager: ObservableObject {
         savePanel.title = "Duplicate File"
         savePanel.message = "Choose where to save the duplicate file"
 
-        savePanel.begin { response in
-            guard response == .OK, let newURL = savePanel.url else { return }
+        alertManager.runSavePanel(savePanel) { newURL in
+            guard let newURL else { return }
 
             do {
+                let destination = try FileDestination(entry: newURL)
                 if document.isReadOnly {
-                    // `content` is a rendering, not the file: duplicate the bytes on disk.
-                    if FileManager.default.fileExists(atPath: newURL.path) { try FileManager.default.removeItem(at: newURL) }
-                    try FileManager.default.copyItem(at: document.url, to: newURL)
+                    // `content` is a rendering, not the file: duplicate the bytes on disk, of the
+                    // file that was opened and not of one its path was made to lead to since.
+                    let source = try FileDestination(following: document.url)
+                    guard source == document.destination else {
+                        throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "“\(document.name)” now leads to a different file: \(source.path)"])
+                    }
+                    let bytes = try RegularFile.read(source.url, maxBytes: Self.maxDocumentBytes)
+                    try destination.replace { try bytes.write(to: $0) }
                 } else {
-                    let enc = DocumentManager.encoding(for: document.detectedEncoding)
-                    try document.content.write(to: newURL, atomically: true, encoding: enc)
+                    _ = try Self.write(document, to: destination)
                 }
                 // Open the duplicated file
                 self.loadDocument(from: newURL)
@@ -1009,8 +1003,8 @@ class DocumentManager: ObservableObject {
         savePanel.title = "Rename File"
         savePanel.message = "Enter a new name for the file"
 
-        savePanel.begin { response in
-            guard response == .OK, let newURL = savePanel.url else { return }
+        alertManager.runSavePanel(savePanel) { newURL in
+            guard let newURL else { return }
 
             // Don't do anything if the name hasn't changed
             guard newURL != document.url else { return }
@@ -1024,7 +1018,7 @@ class DocumentManager: ObservableObject {
                 // lost every other field.
                 if let index = self.openDocuments.firstIndex(where: { $0.id == document.id }) {
                     self.stopWatchingFile(for: document)
-                    self.openDocuments[index].url = newURL
+                    self.openDocuments[index].noteMoved(to: newURL)
                     // Refresh the security-scoped bookmark to the new path so subsequent saves
                     // still have access.
                     self.openDocuments[index].bookmarkData = try? newURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -1044,8 +1038,8 @@ class DocumentManager: ObservableObject {
         savePanel.title = "Move File"
         savePanel.message = "Choose a new location for the file"
 
-        savePanel.begin { response in
-            guard response == .OK, let newURL = savePanel.url else { return }
+        alertManager.runSavePanel(savePanel) { newURL in
+            guard let newURL else { return }
 
             // Don't do anything if the location hasn't changed
             guard newURL != document.url else { return }
@@ -1056,7 +1050,7 @@ class DocumentManager: ObservableObject {
 
                 if let index = self.openDocuments.firstIndex(where: { $0.id == document.id }) {
                     self.stopWatchingFile(for: document)
-                    self.openDocuments[index].url = newURL
+                    self.openDocuments[index].noteMoved(to: newURL)
                     self.openDocuments[index].bookmarkData = try? newURL.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
                     self.startWatchingFile(for: self.openDocuments[index])
                     self.migrateScrollPosition(from: oldURL, to: newURL)
@@ -1089,6 +1083,8 @@ struct MarkdownDocument: Identifiable {
 
     let id: UUID
     var url: URL
+    /// The file this document was read from, links followed: where a save may go without asking.
+    var destination: FileDestination?
     var content: String
     var kind: Kind = .markdown
     /// True for documents whose `content` is a rendering of the file rather than the file
@@ -1114,6 +1110,7 @@ struct MarkdownDocument: Identifiable {
          detectedEncoding: String = "UTF-8") {
         self.id = id
         self.url = url
+        self.destination = try? FileDestination(following: url)
         self.content = content
         self.isDirty = isDirty
         self.isUntitled = isUntitled
@@ -1124,6 +1121,15 @@ struct MarkdownDocument: Identifiable {
 
     var name: String {
         url.lastPathComponent
+    }
+
+    /// The app moved the item at `url` to `newURL`. When that item is a link, the document's file
+    /// did not move, so a relative link that leads elsewhere from its new place is noticed on save.
+    mutating func noteMoved(to newURL: URL) {
+        url = newURL
+        if let moved = try? FileDestination(entry: newURL), moved == (try? FileDestination(following: newURL)) {
+            destination = moved
+        }
     }
 }
 

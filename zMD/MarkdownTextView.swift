@@ -11,10 +11,8 @@ struct MarkdownTextView: NSViewRepresentable {
     /// the message is opened, so no remote image is ever fetched for them, whatever the
     /// rendered markdown contains.
     let allowsRemoteContent: Bool
-    /// Identifies which open document this pane is currently displaying. Threaded through to
-    /// the Coordinator and stamped on every posted `.diagramRendered` notification so a
-    /// diagram/math render completing in one pane cannot invalidate another pane's cache
-    /// (Plan 003 — was previously a global, unscoped notification).
+    /// Identifies which open document this pane is currently displaying. The coordinator keeps
+    /// what it loaded and rendered only for as long as this stays the same.
     let documentId: UUID
     @Binding var scrollToHeadingId: String?
     let searchText: String
@@ -41,6 +39,10 @@ struct MarkdownTextView: NSViewRepresentable {
     /// Click on a rendered task checkbox: (ordinal among rendered checkboxes, rendered checked
     /// state, rendered item text) → whether the source was changed.
     let onToggleTask: ((Int, Bool, String) -> Bool)?
+    /// Set on the copy that builds the text: the coordinator's record of what this document
+    /// loaded, and what its raw HTML blocks may still show.
+    private var resources: PreviewResources?
+    private var htmlImages: PreviewHTMLBlock.ImageBudget?
 
     init(content: String, baseURL: URL?, directoryBookmark: Data? = nil, allowsRemoteContent: Bool = true, documentId: UUID, scrollToHeadingId: Binding<String?>, searchText: String, currentMatchIndex: Int, fontStyle: SettingsManager.FontStyle, zoomLevel: CGFloat = 1.0, initialScrollPosition: CGFloat = 0, onScrollPositionChanged: ((CGFloat) -> Void)? = nil, onMatchCountChanged: ((Int) -> Void)? = nil, onScrollPercentChanged: ((CGFloat) -> Void)? = nil, scrollToPercent: CGFloat? = nil, isRegexSearch: Bool = false, isCaseSensitive: Bool = false, contentAlignment: SettingsManager.ContentAlignment = .left, contentWidth: SettingsManager.ContentWidth = .medium, onToggleTask: ((Int, Bool, String) -> Bool)? = nil) {
         self.content = content
@@ -99,8 +101,6 @@ struct MarkdownTextView: NSViewRepresentable {
         // Store reference for coordinator
         context.coordinator.textView = textView
         context.coordinator.scrollView = scrollView
-        context.coordinator.baseURL = baseURL
-        context.coordinator.documentId = documentId
         context.coordinator.onScrollPositionChanged = onScrollPositionChanged
         context.coordinator.onMatchCountChanged = onMatchCountChanged
         context.coordinator.onScrollPercentChanged = onScrollPercentChanged
@@ -114,19 +114,11 @@ struct MarkdownTextView: NSViewRepresentable {
             object: scrollView.contentView
         )
 
-        // Listen for diagram render completions. Registered with object: nil (rather than
-        // filtering here via NotificationCenter's own object-equality matching) because the
-        // poster's object is a UUID value type — NotificationCenter's object filter is not
-        // documented/reliable for value-type identity, so filtering happens explicitly inside
-        // diagramDidRender(_:) instead (Plan 003).
-        NotificationCenter.default.addObserver(
-            context.coordinator,
-            selector: #selector(Coordinator.diagramDidRender(_:)),
-            name: .diagramRendered,
-            object: nil
-        )
-
         return scrollView
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.stopLoading()
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
@@ -142,21 +134,13 @@ struct MarkdownTextView: NSViewRepresentable {
         // onContentChange data-loss bug).
         (textView as? PreviewTextView)?.onToggleTask = onToggleTask
 
-        // Captured BEFORE the reassignment below so we can tell a tab/document switch apart
-        // from a same-document content edit (Plan 009) — the coordinator is reused across
-        // document switches within a pane (see comment below), so `documentId` itself always
-        // reads as "current" by the time the debounce decision is made unless we snapshot the
-        // prior value first.
-        let previousDocumentId = context.coordinator.documentId
-
-        // Coordinator instances are reused across document switches within the same pane
-        // (same view identity, new `content`/`documentId` params) — refresh this on every
-        // pass so the diagram-render filter always reflects what's CURRENTLY displayed, not
-        // whichever document this pane showed when the NSView was first created (Plan 003).
-        context.coordinator.documentId = documentId
+        // Coordinator instances are reused across document switches within the same pane (same
+        // view identity, new `content`/`documentId` params). Another document is rebuilt even
+        // when its text is the same: its images and links are its own.
+        let documentSwitched = context.coordinator.take(self)
 
         // Check if content changed
-        let contentChanged = context.coordinator.lastContent != content
+        let contentChanged = documentSwitched || context.coordinator.lastContent != content
         let searchChanged = context.coordinator.lastSearchText != searchText
             || context.coordinator.lastIsRegex != isRegexSearch
             || context.coordinator.lastIsCaseSensitive != isCaseSensitive
@@ -166,12 +150,6 @@ struct MarkdownTextView: NSViewRepresentable {
         // caps) without changing content or zoom. Font style previously had no trigger at
         // all — switching it in Settings left the preview stale until the next edit or zoom.
         let styleChanged = context.coordinator.lastStyleKey != styleKey
-        let documentSwitched = previousDocumentId != documentId
-        // `lastContent == nil` covers both "first render of a fresh/reused Coordinator" and
-        // "diagram-render-forced rebuild" (diagramDidRender resets `lastContent` to nil to force
-        // a rebuild, Plan 003) — neither is live typing, so both must rebuild immediately rather
-        // than ride the typing debounce below.
-        let isFreshOrForcedRebuild = context.coordinator.lastContent == nil
 
         // Keep the Coordinator's mode flags in sync so a future tick can detect the NEXT toggle.
         context.coordinator.lastIsRegex = isRegexSearch
@@ -179,11 +157,12 @@ struct MarkdownTextView: NSViewRepresentable {
 
         // Full rebuild when content or zoom changes. Debounce ONLY a same-document content edit
         // (live typing) with no zoom change — everything else (zoom, tab/document switch, first
-        // render, diagram-render-forced rebuild) rebuilds with zero delay (Plan 009).
+        // render) rebuilds with zero delay (Plan 009). Things that finish loading do not come
+        // through here: the coordinator rebuilds for them itself.
         if contentChanged || zoomChanged || styleChanged {
             context.coordinator.lastZoomLevel = zoomLevel
             context.coordinator.lastStyleKey = styleKey
-            let isPureContentEdit = contentChanged && !zoomChanged && !styleChanged && !documentSwitched && !isFreshOrForcedRebuild
+            let isPureContentEdit = !zoomChanged && !styleChanged && !documentSwitched
             context.coordinator.scheduleRebuild(
                 for: self,
                 textView: textView,
@@ -252,11 +231,10 @@ struct MarkdownTextView: NSViewRepresentable {
     class Coordinator: NSObject, NSTextViewDelegate {
         var textView: NSTextView?
         var scrollView: NSScrollView?
-        var baseURL: URL?
-        // Which open document this pane is CURRENTLY displaying — refreshed on every
-        // updateNSView pass (see comment there). Used to filter incoming .diagramRendered
-        // notifications so a render belonging to a different document/pane is ignored (Plan 003).
-        var documentId: UUID?
+        /// What SwiftUI wanted shown last.
+        private var shown: MarkdownTextView?
+        var baseURL: URL? { shown?.baseURL }
+        var documentId: UUID? { shown?.documentId }
         var headingRanges: [String: NSRange] = [:]
         var lastContent: String?
         var lastSearchText: String?
@@ -291,41 +269,69 @@ struct MarkdownTextView: NSViewRepresentable {
         // synchronous, so save/source-editor content is never delayed or dropped.
         nonisolated(unsafe) private var rebuildDebounceTimer: Timer?
         nonisolated(unsafe) private var interruptibleScrollTimer: Timer?
-        // Image cache shared across renders
-        static var imageCache: NSCache<NSString, NSImage> = {
-            let cache = NSCache<NSString, NSImage>()
-            cache.countLimit = Cache.imageCountLimit
-            cache.totalCostLimit = Cache.imageByteLimit
-            return cache
-        }()
-        static var remoteImageInFlight: Set<String> = []
-        static var remoteImageFailures: Set<String> = []
-        // Diagram/math cache — uses the diagram-specific limits, which are much higher than
-        // the image limits because math images are tiny but appear in large numbers in
-        // technical docs (~300+ inline spans is common). Old shared image limit (100) thrashed.
-        static var diagramCache: NSCache<NSString, NSImage> = {
-            let cache = NSCache<NSString, NSImage>()
-            cache.countLimit = Cache.diagramCountLimit
-            cache.totalCostLimit = Cache.diagramByteLimit
-            return cache
-        }()
-        // Element-level rendering cache for incremental updates
-        var elementCache: [String: NSAttributedString] = [:]
-        var lastZoomKey: String = ""
+        nonisolated(unsafe) private var loadTimer: Timer?
+        private var pacer = RebuildPacer()
+        /// What the shown document loaded, and its rendered elements. Both start afresh with
+        /// another document.
+        private(set) var resources = PreviewResources(documentURL: nil)
+        fileprivate var elementCache: [String: RenderedElement] = [:]
+        fileprivate var lastZoomKey: String = ""
 
-        // Scroll Y captured at the moment a diagram-render notification arrived. After the
-        // rebuild lands, updateNSView restores to this exact Y — preserving the user's scroll
+        // Where to scroll once a rebuild that the user did not ask for lands — preserving their
         // position rather than letting setAttributedString reset to 0 or anchor-based restore
         // visibly shift it. The visible content at that Y may be slightly different post-rebuild
-        // (math images replaced text placeholders) but the viewport doesn't jump.
-        var pendingDiagramScrollY: CGFloat?
+        // (images replaced text placeholders) but the viewport doesn't jump.
+        private var pinnedScrollY: CGFloat?
+
+        // MARK: - The shown document
+
+        /// Takes over what is to be shown from now on. True when that is another document, or the
+        /// same one in another folder: nothing loaded or rendered so far applies to it.
+        func take(_ parent: MarkdownTextView) -> Bool {
+            let previous = shown
+            shown = parent
+            guard previous?.documentId != parent.documentId
+                    || previous?.allowsRemoteContent != parent.allowsRemoteContent
+                    || previous?.baseURL?.deletingLastPathComponent() != parent.baseURL?.deletingLastPathComponent()
+            else { return false }
+            stopLoading()
+            resources = PreviewResources(documentURL: parent.baseURL)
+            resources.onChange = { [weak self] in self?.somethingLoaded() }
+            elementCache.removeAll()
+            // A document that was moved stays where it was scrolled to.
+            pinnedScrollY = previous?.documentId == parent.documentId ? scrollView?.contentView.bounds.origin.y : nil
+            return true
+        }
+
+        /// The document is no longer shown here.
+        func stopLoading() {
+            loadTimer?.invalidate()
+            loadTimer = nil
+            resources.cancelAll()
+        }
+
+        /// An image, diagram or expression arrived: rebuild, but not for each one of many.
+        private func somethingLoaded() {
+            let now = ProcessInfo.processInfo.systemUptime
+            let delay = pacer.dueAfterLoad(at: now) - now
+            loadTimer?.invalidate()
+            loadTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.rebuildForLoaded() }
+            }
+        }
+
+        private func rebuildForLoaded() {
+            guard let shown, let textView, let scrollView else { return }
+            pinnedScrollY = scrollView.contentView.bounds.origin.y
+            scheduleRebuild(for: shown, textView: textView, scrollView: scrollView, contentChanged: true, immediate: true)
+        }
 
         // MARK: - Preview Rebuild (debounced during typing, Plan 009)
 
         /// Entry point `updateNSView` routes every full-rebuild trigger through. `immediate`
         /// distinguishes live typing (debounced 150ms, coalescing a burst of keystrokes into one
         /// rebuild) from everything else — zoom changes, tab/document switches, first render, and
-        /// diagram-render-forced rebuilds (Plan 003) — which must land with zero delay. `parent`
+        /// things that finished loading — which must land with zero delay. `parent`
         /// is captured as a value-type snapshot at the moment of the call, so a debounced timer
         /// firing later always rebuilds against the content that was current when it was
         /// (re)scheduled — each keystroke re-invalidates and reschedules with the latest snapshot,
@@ -357,6 +363,10 @@ struct MarkdownTextView: NSViewRepresentable {
         /// moved here so they run against the freshly rebuilt text storage regardless of whether
         /// this was reached immediately or after the debounce delay.
         private func performRebuild(for parent: MarkdownTextView, textView: NSTextView, scrollView: NSScrollView, contentChanged: Bool) {
+            // Everything that arrived so far is picked up here.
+            loadTimer?.invalidate()
+            let start = ProcessInfo.processInfo.systemUptime
+            defer { pacer.rebuilt(from: start, to: ProcessInfo.processInfo.systemUptime) }
             let (attributedString, headingRanges) = parent.buildAttributedString(coordinator: self)
             textView.textStorage?.setAttributedString(attributedString)
             self.headingRanges = headingRanges
@@ -376,10 +386,9 @@ struct MarkdownTextView: NSViewRepresentable {
             if contentChanged {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
-                    if let pinY = self.pendingDiagramScrollY {
-                        // Diagram-render rebuild: clamp scroll back to the exact Y the user
-                        // was at before the rebuild.
-                        self.pendingDiagramScrollY = nil
+                    if let pinY = self.pinnedScrollY {
+                        // Clamp scroll back to the exact Y the user was at before the rebuild.
+                        self.pinnedScrollY = nil
                         self.restoreScrollPosition(pinY, in: scrollView)
                     } else if parent.initialScrollPosition > 10 && parent.searchText.isEmpty {
                         self.restoreScrollPosition(parent.initialScrollPosition, in: scrollView)
@@ -684,46 +693,6 @@ struct MarkdownTextView: NSViewRepresentable {
             }
         }
 
-        // Debounce diagram-render notifications so a doc with N Mermaid/KaTeX blocks doesn't
-        // force N full rebuilds during initial open (M2). 100ms is below the perceptible-flicker
-        // threshold and comfortably groups the burst from a normal multi-diagram doc.
-        nonisolated(unsafe) private var diagramCoalesceTimer: Timer?
-
-        // Plan 003: every open pane's coordinator registers for this notification (object: nil
-        // — see registration comment in makeNSView), so without filtering, a diagram/math
-        // render completing in ANY tab/pane would clear every OTHER open pane's elementCache
-        // and force a full re-parse, even for documents with no diagrams at all. Filter to only
-        // the document this pane is currently displaying.
-        @objc func diagramDidRender(_ notification: Notification) {
-            guard let renderedDocumentId = notification.object as? UUID,
-                  let myDocumentId = self.documentId,
-                  renderedDocumentId == myDocumentId else { return }
-            diagramCoalesceTimer?.invalidate()
-            diagramCoalesceTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    // Re-check identity at fire time, not just at notification-arrival time.
-                    guard self.documentId == myDocumentId else { return }
-                    // Snapshot scroll Y so the post-rebuild restore pins to the user's current
-                    // scroll position (not initialScrollPosition, and not an anchor-char position
-                    // that visibly shifts when math attachments arrive above the viewport).
-                    if let scrollView = self.scrollView {
-                        self.pendingDiagramScrollY = scrollView.contentView.bounds.origin.y
-                    }
-                    self.lastContent = nil
-                    self.elementCache.removeAll()
-                    // Force SwiftUI to re-evaluate the view body so updateNSView fires and
-                    // rebuilds with the now-cached image. Without this, the math/Mermaid
-                    // placeholder text stays on screen until the user scrolls/types/resizes
-                    // (regression introduced when adding the 100ms coalesce in Phase 5).
-                    // Keyed per-document (Plan 003) so this bump only invalidates this document's
-                    // own tick, not a shared counter every open pane's ObservableObject subscriber
-                    // would otherwise treat as "something changed, re-render everything".
-                    DocumentManager.shared.diagramRenderTicks[myDocumentId, default: 0] &+= 1
-                }
-            }
-        }
-
         @objc func scrollViewDidScroll(_ notification: Notification) {
             guard let clipView = notification.object as? NSClipView else { return }
 
@@ -777,7 +746,7 @@ struct MarkdownTextView: NSViewRepresentable {
             // nonisolated APIs.
             scrollDebounceTimer?.invalidate()
             syncDebounceTimer?.invalidate()
-            diagramCoalesceTimer?.invalidate()
+            loadTimer?.invalidate()
             rebuildDebounceTimer?.invalidate()
             interruptibleScrollTimer?.invalidate()
             NotificationCenter.default.removeObserver(self)
@@ -785,6 +754,20 @@ struct MarkdownTextView: NSViewRepresentable {
     }
 
     // MARK: - Build Attributed String
+
+    /// An element as it was rendered, and what that depended on besides its own text.
+    fileprivate struct RenderedElement {
+        let text: NSAttributedString
+        let uses: [PreviewResources.Use]
+        /// Raw HTML: base64 bytes of the images in it, and the budget if that left some out.
+        let inlinedBytes: Int
+        let cutToBudget: Int?
+
+        /// Whether rendering it now would show the same images.
+        func fits(in images: PreviewHTMLBlock.ImageBudget) -> Bool {
+            inlinedBytes <= images.remaining && (cutToBudget == nil || cutToBudget == images.remaining)
+        }
+    }
 
     private func buildAttributedString(coordinator: Coordinator) -> (NSAttributedString, [String: NSRange]) {
         let parser = MarkdownParser.shared
@@ -803,6 +786,9 @@ struct MarkdownTextView: NSViewRepresentable {
         // fenced code block). Now `extractHeadings` skips fenced/frontmatter, so both sequences
         // are aligned — but we also track slug-counts here to handle duplicates defensively.
         var parsedHeadingIndex = 0
+        let resources = coordinator.resources, htmlImages = PreviewHTMLBlock.ImageBudget()
+        var builder = self
+        (builder.resources, builder.htmlImages) = (resources, htmlImages)
 
         // Manage element cache — invalidate on zoom, font, OR appearance change. H4: code-block
         // and html-block renderers bake resolved RGB into the cached fragment, so toggling system
@@ -810,8 +796,7 @@ struct MarkdownTextView: NSViewRepresentable {
         // appearance in the cache key forces a rebuild on theme flip.
         let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let zoomKey = "\(zoomLevel)-\(styleKey)-\(isDark ? "d" : "l")"
-        let cacheValid = coordinator.lastZoomKey == zoomKey
-        if !cacheValid {
+        if coordinator.lastZoomKey != zoomKey {
             coordinator.elementCache.removeAll()
             coordinator.lastZoomKey = zoomKey
         }
@@ -819,36 +804,29 @@ struct MarkdownTextView: NSViewRepresentable {
         for element in elements {
             let startPos = result.length
 
-            // Elements whose appearance depends on an out-of-band async resource (remote images,
-            // Mermaid/LaTeX diagrams rendered by WebRenderer) must
-            // NOT be cached by content id: their first render inserts a "[Image: alt]" / "[Rendering…]"
-            // placeholder, and caching that placeholder freezes the wrong visual even after the
-            // diagramDidRender notification clears `elementCache`.
-            // HTML blocks are cached: sanitized, they load nothing, and re-importing every block on
-            // each keystroke or render tick repeated the importer's cost (security finding,
-            // 2026-12). Their local images depend on the document's folder, so that is in the key.
-            let skipCache: Bool
-            var cacheKey = element.id
-            switch element {
-            case .image, .mermaidBlock, .displayMath:
-                skipCache = true
-            case .htmlBlock:
-                skipCache = false
-                cacheKey += "|" + (baseURL?.deletingLastPathComponent().path ?? "")
-            default:
-                skipCache = false
-            }
-            if !skipCache { liveKeys.insert(cacheKey) }
-
-            if !skipCache, cacheValid, let cached = coordinator.elementCache[cacheKey] {
-                result.append(cached)
+            // An element is rendered once, until something it depends on changes: an image or
+            // diagram it waits for arrives, a file it shows is replaced, or the raw HTML blocks
+            // before it leave it another image budget. Whatever arrives for one element, all others
+            // keep what they have. Everything used to be rendered again for every arrival, with
+            // one run of AppKit's HTML importer per block (security finding, 2026-12).
+            let key = element.id
+            let isRepeat = !liveKeys.insert(key).inserted
+            if let known = coordinator.elementCache[key], resources.areCurrent(known.uses),
+               isRepeat || known.fits(in: htmlImages) {
+                result.append(known.text)
+                resources.keep(known.uses)
+                // A repeated block shares the images of the first.
+                if !isRepeat { htmlImages.remaining -= known.inlinedBytes }
             } else {
-                renderElement(element, to: result)
-                let endPos = result.length
-                if !skipCache, endPos > startPos {
-                    let fragment = result.attributedSubstring(from: NSRange(location: startPos, length: endPos - startPos))
-                    coordinator.elementCache[cacheKey] = fragment
-                }
+                let budget = htmlImages.remaining, refusals = htmlImages.refusals
+                resources.beginElement()
+                builder.renderElement(element, to: result)
+                coordinator.elementCache[key] = RenderedElement(
+                    text: result.attributedSubstring(from: NSRange(location: startPos, length: result.length - startPos)),
+                    uses: resources.endElement(),
+                    inlinedBytes: budget - htmlImages.remaining,
+                    cutToBudget: htmlImages.refusals > refusals ? budget : nil
+                )
             }
 
             // Track heading ranges for outline navigation. extractHeadings now skips
@@ -865,6 +843,7 @@ struct MarkdownTextView: NSViewRepresentable {
         if coordinator.elementCache.count > liveKeys.count {
             coordinator.elementCache = coordinator.elementCache.filter { liveKeys.contains($0.key) }
         }
+        resources.endBuild()
 
         // C6: search highlighting is applied after the rebuild via updateMatchHighlighting (which
         // paints the ranges from findMatchRanges, honoring regex and case-sensitive mode), not here
@@ -996,15 +975,7 @@ struct MarkdownTextView: NSViewRepresentable {
                 itemText = String(text.dropFirst(4))
                 orderedCounters[level] = nil
             } else if isOrdered {
-                let counter: Int
-                if let existing = orderedCounters[level] {
-                    counter = existing + 1
-                } else if let start = startNumber {
-                    // First item at this level — honor the explicit start number from source.
-                    counter = start
-                } else {
-                    counter = 1
-                }
+                let counter = MarkdownParser.listNumber(after: orderedCounters[level], start: startNumber)
                 orderedCounters[level] = counter
                 bulletPrefix = "\(counter).  "
             } else {
@@ -1385,80 +1356,34 @@ struct MarkdownTextView: NSViewRepresentable {
     }
 
     private func appendImage(alt: String, path: String, to result: NSMutableAttributedString) {
-        if let image = loadImage(path: path) {
-            let attachment = NSTextAttachment()
-            let maxWidth = contentWidth.attachmentMaxWidth
-            let scale = min(1.0, maxWidth / image.size.width)
-            let newSize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        if let image = loadImage(path: path), appendBlockImage(image, to: result) { return }
+        // Show placeholder for missing image
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: fontStyle.nsFont(size: 14 * zoomLevel),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        result.append(NSAttributedString(string: "[Image: \(alt.isEmpty ? path : alt)]\n", attributes: attributes))
+    }
 
-            let displayImage = (image.copy() as? NSImage) ?? image
-            displayImage.size = newSize
-            attachment.image = displayImage
-
-            let imageString = NSAttributedString(attachment: attachment)
-            result.append(NSAttributedString(string: "\n"))
-            result.append(imageString)
-            result.append(NSAttributedString(string: "\n\n"))
-        } else {
-            // Show placeholder for missing image
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: fontStyle.nsFont(size: 14 * zoomLevel),
-                .foregroundColor: NSColor.secondaryLabelColor
-            ]
-            result.append(NSAttributedString(string: "[Image: \(alt.isEmpty ? path : alt)]\n", attributes: attributes))
-        }
+    /// `image` on a line of its own, scaled down to the column. False when it must not be drawn.
+    private func appendBlockImage(_ image: NSImage, to result: NSMutableAttributedString) -> Bool {
+        guard let size = DocumentImage.displaySize(image.size, maxWidth: contentWidth.attachmentMaxWidth) else { return false }
+        let attachment = NSTextAttachment()
+        let displayImage = (image.copy() as? NSImage) ?? image
+        displayImage.size = size
+        attachment.image = displayImage
+        result.append(NSAttributedString(string: "\n"))
+        result.append(NSAttributedString(attachment: attachment))
+        result.append(NSAttributedString(string: "\n\n"))
+        return true
     }
 
     private func loadImage(path: String) -> NSImage? {
-        // L3: cache key composed of (baseURL.path, path) so two open documents in different
-        // folders can each have an `image.png` without one's image overwriting the other's
-        // entry. Remote URLs are unique by URL alone, so we leave them keyed on `path`.
-        let cacheKey: String = {
-            if path.hasPrefix("http://") || path.hasPrefix("https://") { return path }
-            return (baseURL?.deletingLastPathComponent().path ?? "") + "\u{1F}" + path
-        }()
-        if let cached = Coordinator.imageCache.object(forKey: cacheKey as NSString) {
-            return cached
-        }
-
-        // Remote URL — return nil (placeholder) and load asynchronously.
-        // Posts .diagramRendered when the image lands so the preview rebuilds and the placeholder
-        // text gets replaced with the actual image. (Piggybacks on the existing diagram refresh hook.)
+        // A download shows as the placeholder until it arrives, and for good if it fails.
         if path.hasPrefix("http://") || path.hasPrefix("https://") {
-            guard allowsRemoteContent,
-                  !Coordinator.remoteImageFailures.contains(cacheKey),
-                  !Coordinator.remoteImageInFlight.contains(cacheKey),
-                  let url = URL(string: path) else {
-                return nil
-            }
-
-            Coordinator.remoteImageInFlight.insert(cacheKey)
-            // Captured locally (not via implicit `self`) so the notification carries the
-            // document this image load belongs to — a different pane's coordinator ignores it
-            // (Plan 003).
-            let docId = documentId
-            // URLSession instead of the old synchronous NSImage(contentsOf:) on a global queue —
-            // that path had no timeout, so a hung server pinned a dispatch thread indefinitely.
-            Task {
-                let image: NSImage?
-                if let (data, _) = try? await URLSession.shared.data(from: url) {
-                    image = NSImage(data: data)
-                } else {
-                    image = nil
-                }
-                await MainActor.run {
-                    Coordinator.remoteImageInFlight.remove(cacheKey)
-                    guard let image = image else {
-                        Coordinator.remoteImageFailures.insert(cacheKey)
-                        return
-                    }
-
-                    Coordinator.remoteImageFailures.remove(cacheKey)
-                    Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
-                    NotificationCenter.default.post(name: .diagramRendered, object: docId)
-                }
-            }
-            return nil
+            guard allowsRemoteContent, let url = URL(string: path),
+                  case .ready(let image)? = resources?.state(of: .remote(url)) else { return nil }
+            return image
         }
 
         // Activate directory security scope for relative image access
@@ -1477,37 +1402,18 @@ struct MarkdownTextView: NSViewRepresentable {
             }
         }
 
-        // Local file — synchronous is fine for local disk I/O. Same resolver as every export, so
-        // an export never embeds a file this preview did not show.
-        let resolvedURL = MarkdownParser.resolveLocalImage(path, documentURL: baseURL)
-
-        if let url = resolvedURL, let image = NSImage(contentsOf: url) {
-            Coordinator.imageCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
-            return image
-        }
-
-        return nil
+        // Local file — synchronous is fine for local disk I/O. Same resolver and same check as
+        // every export, so an export never embeds a file this preview did not show.
+        return resources?.localImage(path)
     }
 
     // MARK: - Mermaid & Math
 
     private func appendMermaidBlock(code: String, to result: NSMutableAttributedString) {
-        let cacheKey = "mermaid-" + code
-        if let cached = Coordinator.diagramCache.object(forKey: cacheKey as NSString) {
-            // Embed cached image
-            let attachment = NSTextAttachment()
-            let maxWidth = contentWidth.attachmentMaxWidth
-            let scale = min(1.0, maxWidth / cached.size.width)
-            let newSize = NSSize(width: cached.size.width * scale, height: cached.size.height * scale)
-            let resized = NSImage(size: newSize)
-            resized.lockFocus()
-            cached.draw(in: NSRect(origin: .zero, size: newSize))
-            resized.unlockFocus()
-            attachment.image = resized
-            result.append(NSAttributedString(string: "\n"))
-            result.append(NSAttributedString(attachment: attachment))
-            result.append(NSAttributedString(string: "\n\n"))
-        } else {
+        switch resources?.state(of: .mermaid(code)) {
+        case .ready(let image)? where appendBlockImage(image, to: result):
+            break
+        case .loading?:
             // Show styled loading placeholder
             let placeholderStyle = NSMutableParagraphStyle()
             placeholderStyle.alignment = .center
@@ -1523,50 +1429,43 @@ struct MarkdownTextView: NSViewRepresentable {
             ]))
             placeholder.append(NSAttributedString(string: "\n", attributes: [:]))
             result.append(placeholder)
-
-            // Captured locally so the notification carries the document this diagram belongs
-            // to — a different pane's coordinator ignores it (Plan 003).
-            let docId = documentId
-            Task { @MainActor in
-                WebRenderer.shared.renderMermaid(code) { image in
-                    guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
-                    NotificationCenter.default.post(name: .diagramRendered, object: docId)
-                }
-            }
+        default:
+            // Not a diagram Mermaid can draw, or too large: its source, like in Quick Look.
+            appendCodeBlock(code: code, language: "mermaid", to: result)
         }
     }
 
     private func appendDisplayMath(latex: String, to result: NSMutableAttributedString) {
-        let cacheKey = "math-display-" + latex
-        if let cached = Coordinator.diagramCache.object(forKey: cacheKey as NSString) {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .center
+        paragraphStyle.paragraphSpacing = 8
+        switch resources?.state(of: .math(math(latex, displayMode: true))) {
+        case .ready(let image)?:
             let attachment = NSTextAttachment()
-            attachment.image = cached
+            attachment.image = image
             result.append(NSAttributedString(string: "\n"))
             result.append(NSAttributedString(attachment: attachment))
             result.append(NSAttributedString(string: "\n\n"))
-        } else {
+        case .loading?:
             // Show styled loading placeholder
-            let paragraphStyle = NSMutableParagraphStyle()
-            paragraphStyle.alignment = .center
-            paragraphStyle.paragraphSpacing = 8
             result.append(NSAttributedString(string: "  Rendering math...\n", attributes: [
                 .font: NSFont.systemFont(ofSize: 13 * zoomLevel, weight: .medium),
                 .foregroundColor: NSColor.tertiaryLabelColor,
                 .paragraphStyle: paragraphStyle
             ]))
-
-            // Captured locally so the notification carries the document this math block
-            // belongs to — a different pane's coordinator ignores it (Plan 003).
-            let docId = documentId
-            Task { @MainActor in
-                WebRenderer.shared.renderMath(latex, displayMode: true) { image in
-                    guard let image = image else { return }
-                    Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
-                    NotificationCenter.default.post(name: .diagramRendered, object: docId)
-                }
-            }
+        default:
+            result.append(NSAttributedString(string: latex + "\n", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 13 * zoomLevel, weight: .regular),
+                .foregroundColor: NSColor.systemPurple,
+                .paragraphStyle: paragraphStyle
+            ]))
         }
+    }
+
+    /// What to ask the renderer for, with glyphs that show up in the current appearance.
+    private func math(_ latex: String, displayMode: Bool) -> WebRenderer.Math {
+        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return WebRenderer.Math(latex: latex, displayMode: displayMode, isDark: isDark)
     }
 
     // MARK: - HTML Block Support
@@ -1581,7 +1480,8 @@ struct MarkdownTextView: NSViewRepresentable {
         // Email bodies are already `EmailHTMLSanitizer` output and go to the importer exactly as
         // the sanitizer wrote them; any rewrite after it could change the tag structure it
         // guarantees. Markdown raw HTML is sanitized here (see `PreviewHTMLBlock`).
-        let resolvedHTML = allowsRemoteContent ? PreviewHTMLBlock.prepare(html, documentURL: baseURL) : html
+        let resolvedHTML = allowsRemoteContent
+            ? PreviewHTMLBlock.prepare(html, documentURL: baseURL, images: htmlImages ?? PreviewHTMLBlock.ImageBudget()) : html
 
         // Wrap HTML with styling that matches the app theme
         let styledHTML = """
@@ -1686,11 +1586,9 @@ struct MarkdownTextView: NSViewRepresentable {
                 tokenAttributes[.backgroundColor] = NSColor.systemYellow.withAlphaComponent(0.35)
                 result.append(formatInlineMarkdown(text, attributes: tokenAttributes, stripCodeSpanSentinel: false))
             case .image(let alt, let source):
-                if let image = loadImage(path: source) {
+                if let image = loadImage(path: source),
+                   let displaySize = DocumentImage.displaySize(image.size, maxHeight: baseFont.pointSize * 2.2) {
                     let attachment = NSTextAttachment()
-                    let maxHeight = baseFont.pointSize * 2.2
-                    let scale = image.size.height > 0 ? min(1.0, maxHeight / image.size.height) : 1.0
-                    let displaySize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
                     let displayImage = (image.copy() as? NSImage) ?? image
                     displayImage.size = displaySize
                     attachment.image = displayImage
@@ -1733,8 +1631,6 @@ struct MarkdownTextView: NSViewRepresentable {
         }
 
         for (fullRange, latex) in spans.reversed() {
-            let cacheKey = "math-inline-" + latex
-
             // Preserve the existing attributes (especially .paragraphStyle, which carries the
             // table-cell textBlocks attribute). NSAttributedString(attachment:) and a fresh
             // dictionary both strip the paragraph style; without it, table cells containing math
@@ -1742,7 +1638,7 @@ struct MarkdownTextView: NSViewRepresentable {
             var existing = result.attributes(at: fullRange.location, effectiveRange: nil)
             existing[Self.mathSpanSentinel] = nil
 
-            if let cached = Coordinator.diagramCache.object(forKey: cacheKey as NSString) {
+            if case .ready(let image)? = resources?.state(of: .math(math(latex, displayMode: false))) {
                 // Replace with image attachment, sized to match the surrounding line height.
                 // takeSnapshot returns NSImages whose pixel dimensions are at the device scale
                 // (2x on retina), and NSTextAttachment displays at NSImage.size in points —
@@ -1750,9 +1646,9 @@ struct MarkdownTextView: NSViewRepresentable {
                 // metrics + table cell widths. Scale to the body font's point size, preserving
                 // aspect ratio, with a small descent offset so the math sits on the baseline.
                 let attachment = NSTextAttachment()
-                attachment.image = cached
+                attachment.image = image
                 let baseFontSize: CGFloat = fontStyle.nsFont(size: 14 * zoomLevel).pointSize
-                let aspect = cached.size.height > 0 ? cached.size.width / cached.size.height : 1
+                let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
                 let displayHeight = baseFontSize * 1.1
                 let displayWidth = displayHeight * aspect
                 attachment.bounds = CGRect(x: 0, y: -2, width: displayWidth, height: displayHeight)
@@ -1760,23 +1656,13 @@ struct MarkdownTextView: NSViewRepresentable {
                 replacement.addAttributes(existing, range: NSRange(location: 0, length: replacement.length))
                 result.replaceCharacters(in: fullRange, with: replacement)
             } else {
-                // Style as code-like placeholder and trigger async render. Merge math styling
-                // on top of the existing attrs so paragraph style is preserved (see above).
+                // Style as code-like placeholder, also for good if it cannot be rendered. Merge
+                // math styling on top of the existing attrs so paragraph style is preserved (see
+                // above).
                 var attributes = existing
                 attributes[.font] = NSFont.monospacedSystemFont(ofSize: 13 * zoomLevel, weight: .regular)
                 attributes[.foregroundColor] = NSColor.systemPurple
                 result.replaceCharacters(in: fullRange, with: NSAttributedString(string: latex, attributes: attributes))
-
-                // Captured locally so the notification carries the document this inline math
-                // belongs to — a different pane's coordinator ignores it (Plan 003).
-                let docId = documentId
-                Task { @MainActor in
-                    WebRenderer.shared.renderMath(latex, displayMode: false) { image in
-                        guard let image = image else { return }
-                        Coordinator.diagramCache.setObject(image, forKey: cacheKey as NSString, cost: RenderBounds.byteCost(of: image))
-                        NotificationCenter.default.post(name: .diagramRendered, object: docId)
-                    }
-                }
             }
         }
     }
@@ -2302,26 +2188,48 @@ nonisolated enum PreviewLinkPolicy {
 /// across a tag (Claude Security findings, 2026-12). Email bodies do not come through here:
 /// they are already sanitizer output and reach the importer unchanged.
 nonisolated enum PreviewHTMLBlock {
-    static func prepare(_ html: String, documentURL: URL?,
-                        imageBudget: Int = EmailHTMLSanitizer.defaultInlineImageBudget) -> String {
+    /// What all raw HTML blocks of one document build may read and show together. Each block used
+    /// to have a budget of its own, so a few kilobytes of markdown could put hundreds of copies of
+    /// one large image into the preview (security finding, 2026-12).
+    final class ImageBudget {
+        /// Base64 bytes of images that blocks may still contain.
+        var remaining = EmailHTMLSanitizer.defaultInlineImageBudget
+        /// How often an image was left out because there was no room for it.
+        fileprivate(set) var refusals = 0
+        /// Bytes of files that may still be read, shown or not.
+        private var readable = EmailHTMLSanitizer.defaultInlineImageBudget / 4 * 3
+        /// Each file is read once, however many blocks show it. nil for one that is not used.
+        private var files: [URL: EmailMessage.Attachment?] = [:]
+
+        fileprivate func image(at file: URL) -> EmailMessage.Attachment? {
+            if let known = files[file] { return known }
+            var image: EmailMessage.Attachment?
+            if let type = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType, EmailHTMLSanitizer.rasterImageType(type) != nil {
+                do {
+                    let data = try RegularFile.read(file, maxBytes: readable)
+                    readable -= data.count
+                    image = EmailMessage.Attachment(filename: file.lastPathComponent, mimeType: type, data: data, contentId: nil, isInline: true)
+                } catch CocoaError.fileReadTooLarge {
+                    refusals += 1
+                } catch {}
+            }
+            files[file] = image
+            return image
+        }
+    }
+
+    static func prepare(_ html: String, documentURL: URL?, images: ImageBudget = ImageBudget()) -> String {
         var rebuilt = ""
         rebuilt.reserveCapacity(html.utf8.count)
         var parts: [String: EmailMessage.Attachment] = [:]
         var cidForSource: [String: String] = [:]
-        var budget = imageBudget
 
         func localImageCID(_ source: String) -> String? {
             if let cid = cidForSource[source] { return cid }
             guard let file = MarkdownParser.resolveLocalImage(source, documentURL: documentURL),
-                  let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType,
-                  EmailHTMLSanitizer.rasterImageType(mime) != nil,
-                  let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                  (size + 2) / 3 * 4 <= budget,
-                  let data = try? Data(contentsOf: file) else { return nil }
-            budget -= (data.count + 2) / 3 * 4
+                  let image = images.image(at: file) else { return nil }
             let cid = "zmd-local-\(parts.count)"
-            parts[cid] = EmailMessage.Attachment(filename: file.lastPathComponent, mimeType: mime, data: data,
-                                                 contentId: cid, isInline: true)
+            parts[cid] = image
             cidForSource[source] = cid
             return cid
         }
@@ -2347,7 +2255,10 @@ nonisolated enum PreviewHTMLBlock {
                 rebuilt += selfClosing ? "/>" : ">"
             }
         }
-        return EmailHTMLSanitizer.sanitize(rebuilt, inlineParts: parts, inlineImageBudget: imageBudget).html
+        let result = EmailHTMLSanitizer.sanitize(rebuilt, inlineParts: parts, inlineImageBudget: images.remaining)
+        images.remaining -= result.inlinedImageBytes
+        if result.isOverImageBudget { images.refusals += 1 }
+        return result.html
     }
 
     private static func escapeAttribute(_ value: String) -> String {

@@ -55,17 +55,11 @@ nonisolated enum QuickLookHTML {
 
     // MARK: - Reading
 
-    /// Reads at most `maxBytes` from `url`. `truncated` is true when the file had more.
+    /// Reads at most `maxBytes` from `url`. `truncated` is true when the file had more. Throws at
+    /// once for anything that is not a regular file: a FIFO named `.md` used to park the thread
+    /// serving the preview for good (security finding, 2026-12).
     static func readPrefix(of url: URL, maxBytes: Int = maxInputBytes) throws -> (data: Data, truncated: Bool) {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        // Ask for one extra byte: that is how we learn the file continues past the cap without a
-        // separate (and, inside the sandbox, not always permitted) attributes lookup.
-        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
-        if data.count > maxBytes {
-            return (data.prefix(maxBytes), true)
-        }
-        return (data, false)
+        try RegularFile.readPrefix(of: url, maxBytes: maxBytes)
     }
 
     // MARK: - Decoding
