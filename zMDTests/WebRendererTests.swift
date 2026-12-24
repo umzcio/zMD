@@ -150,9 +150,13 @@ nonisolated final class WebRendererTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 2, "only the first one waits")
     }
 
+    /// Scroll bars that take up room on the page, as they do on a Mac with a mouse.
+    private static let classicScrollBars = "<style>::-webkit-scrollbar { width: 15px; height: 15px; }</style>"
+
     /// Draws a box as large as the source says, with a blue square in its far corner, or writes the
     /// source if that is no size.
     private static let boxKaTeX = """
+        \(classicScrollBars)
         <script>window.katex = { render: function(latex, element) {
             const size = latex.match(/^(\\d+)x(\\d+)$/);
             if (!size) { element.textContent = latex; return; }
@@ -187,6 +191,7 @@ nonisolated final class WebRendererTests: XCTestCase {
     /// The source is JSON. The picture has a square in the color of the theme, a red label next to
     /// it and a blue square in the far corner, each 20 points wide.
     private static let mermaid = """
+        \(classicScrollBars)
         <script>window.mermaid = {
             initialize: function(config) { this.config = { theme: config.theme }; },
             render: async function(id, code) {

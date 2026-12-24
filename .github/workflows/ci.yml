@@ -19,13 +19,6 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app
 
-      # Temporary, see .github/photo-probe.swift. Removed again by the next commit.
-      - name: Probe
-        run: |
-          swiftc -o "$RUNNER_TEMP/photo-probe" .github/photo-probe.swift
-          "$RUNNER_TEMP/photo-probe" || true
-          exit 1
-
       - name: Build (Debug, unsigned)
         run: |
           xcodebuild -project zMD.xcodeproj -scheme zMD -configuration Debug \

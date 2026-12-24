@@ -129,6 +129,8 @@ class WebRenderer: NSObject {
         \(mermaidLibrary)
         <style>
             html, body { background: transparent; }
+            /* On a Mac with a mouse, scroll bars would cover the edge of a photo. */
+            html { overflow: hidden; }
             /* Diagrams are fitted to this width, not to the view: see photograph(_:of:). */
             body { margin: 0; padding: 16px; width: \(Int(Self.pageSize.width) - 32)px; }
             .container { font-family: -apple-system, sans-serif; }
@@ -341,6 +343,8 @@ class WebRenderer: NSObject {
         \(katexLibrary)
         <style>
             html, body { background: transparent; margin: 0; padding: 0; }
+            /* No scroll bars, as for diagrams. */
+            html { overflow: hidden; }
             /* Formulas wrap at this width, not at that of the view: see photograph(_:of:). */
             body { width: \(Int(Self.pageSize.width))px; }
             /* color is set per-render via JS based on the user's current macOS appearance */
