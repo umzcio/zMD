@@ -12,7 +12,7 @@ final class PreviewResources {
     /// Something that is not there at once.
     enum Key: Hashable {
         case remote(URL)
-        case mermaid(String)
+        case mermaid(WebRenderer.Diagram)
         case math(WebRenderer.Math)
     }
 
@@ -160,7 +160,7 @@ final class PreviewResources {
         loads[key] = Load()
         let cancel = switch key {
         case .remote(let url): request(url, from: sources.remote, for: key)
-        case .mermaid(let code): request(code, from: sources.mermaid, for: key)
+        case .mermaid(let diagram): request(diagram, from: sources.mermaid, for: key)
         case .math(let math): request(math, from: sources.math, for: key)
         }
         if loads[key]?.isLoading == true { loads[key]?.cancel = cancel }

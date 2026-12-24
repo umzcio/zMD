@@ -181,14 +181,17 @@ class ExportManager {
         return tags
     }
 
-    /// Render an NSImage at exactly `size` (in points), letting AppKit downsample.
+    /// Render an NSImage at exactly `size` (in points), letting AppKit downsample. The renderer's
+    /// images are transparent; these are white behind the dark glyphs, for readers with a dark page.
     private nonisolated func resizeImage(_ image: NSImage, to size: NSSize) -> NSImage? {
         let newImage = NSImage(size: size)
         newImage.lockFocus()
         NSGraphicsContext.current?.imageInterpolation = .high
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: size).fill()
         image.draw(in: NSRect(origin: .zero, size: size),
                    from: NSRect(origin: .zero, size: image.size),
-                   operation: .copy,
+                   operation: .sourceOver,
                    fraction: 1.0)
         newImage.unlockFocus()
         return newImage

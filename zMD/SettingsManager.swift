@@ -136,7 +136,14 @@ class SettingsManager: ObservableObject {
     @Published var colorScheme: ColorScheme? {
         didSet {
             UserDefaults.standard.set(colorScheme == .dark ? "dark" : (colorScheme == .light ? "light" : "system"), forKey: DefaultsKeys.colorScheme)
+            applyColorScheme()
         }
+    }
+
+    /// `preferredColorScheme` changes a window. Code, formulas, diagrams and raw HTML take their
+    /// colors from `NSApp.effectiveAppearance`, which has to agree with it.
+    private func applyColorScheme() {
+        NSApplication.shared.appearance = colorScheme.flatMap { NSAppearance(named: $0 == .dark ? .darkAqua : .aqua) }
     }
 
     @Published var fontStyle: FontStyle {
@@ -331,6 +338,8 @@ class SettingsManager: ObservableObject {
                     self?.appearanceTick &+= 1
                 }
             }
+            // After the observer, for a preview that was built before this.
+            self.applyColorScheme()
         }
     }
 

@@ -97,6 +97,17 @@ nonisolated final class InputLimitTests: XCTestCase {
     }
 
     @MainActor
+    func testReturnContinuesAListWithTheSameMarker() {
+        for marker in ["-", "*", "+"] {
+            XCTAssertEqual(textAfterReturn(on: "\(marker) item"), "\(marker) item\n\(marker) ")
+            XCTAssertEqual(textAfterReturn(on: "  \(marker) item"), "  \(marker) item\n  \(marker) ", "in a nested list too")
+            XCTAssertEqual(textAfterReturn(on: "\(marker) "), "\n", "an empty item ends the list")
+        }
+        XCTAssertEqual(textAfterReturn(on: "- [x] done"), "- [x] done\n- [ ] ")
+        XCTAssertEqual(textAfterReturn(on: "9. item"), "9. item\n10. ")
+    }
+
+    @MainActor
     func testReturnNeverTrapsOnOrDeletesANumberedLine() {
         let lines = [
             "9223372036854775807. at Int.max",

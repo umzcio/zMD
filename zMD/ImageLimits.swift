@@ -10,8 +10,8 @@ import ImageIO
 ///
 /// Foundation and ImageIO only: a member of the app, the Quick Look extension and the tests.
 nonisolated enum ImageLimits {
-    /// One bitmap, in pixels. A 2x snapshot of the largest math rect, or the largest Mermaid
-    /// canvas, is about 4096 x 4096 pixels; this leaves room for a 3x display.
+    /// One bitmap, in pixels. The largest picture of a formula, at 2x, or of a diagram is about
+    /// 4096 x 4096 pixels; this leaves room for a 3x display.
     static let maxBitmapDimension = 8192 + 2
     static let maxBitmapArea = 4096 * 4096 * 2
     /// Frames of an animation, and pages of any other container. ImageIO walks a TIFF from its

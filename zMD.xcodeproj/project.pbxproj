@@ -94,6 +94,7 @@
 		51AA000000000000000000B1 /* ImageQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B0 /* ImageQueue.swift */; };
 		51AA000000000000000000B5 /* UpdateInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B4 /* UpdateInstaller.swift */; };
 		51AA000000000000000000B9 /* UpdateInstallerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B8 /* UpdateInstallerTests.swift */; };
+		51AA000000000000000000BD /* WebRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000BC /* WebRendererTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -207,6 +208,7 @@
 		51AA000000000000000000B0 /* ImageQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageQueue.swift; sourceTree = "<group>"; };
 		51AA000000000000000000B4 /* UpdateInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstaller.swift; sourceTree = "<group>"; };
 		51AA000000000000000000B8 /* UpdateInstallerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallerTests.swift; sourceTree = "<group>"; };
+		51AA000000000000000000BC /* WebRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebRendererTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -337,6 +339,7 @@ A1111111 /* zMD.app */,
 				51AA0000000000000000009C /* ImageLimitTests.swift */,
 				51AA000000000000000000AC /* PreviewLoadingTests.swift */,
 				51AA000000000000000000B8 /* UpdateInstallerTests.swift */,
+				51AA000000000000000000BC /* WebRendererTests.swift */,
 			);
 			path = zMDTests;
 			sourceTree = "<group>";
@@ -557,6 +560,7 @@ A1111111 /* zMD.app */,
 				51AA000000000000000000A3 /* ImageLimits.swift in Sources */,
 				51AA000000000000000000AD /* PreviewLoadingTests.swift in Sources */,
 				51AA000000000000000000B9 /* UpdateInstallerTests.swift in Sources */,
+				51AA000000000000000000BD /* WebRendererTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
