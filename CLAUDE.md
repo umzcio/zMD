@@ -78,10 +78,21 @@ zMDApp (App entry point)
 - `MarkdownParser.swift`: Single source of truth for *block*-level parsing (headings, paragraphs, lists, code blocks, tables, blockquotes, images, frontmatter).
 - `InlineMarkdown.swift`: Shared *inline* tokenizer (bold/italic/code/strikethrough/links/images/math) consumed by all four rendering backends — `MarkdownParser` (HTML/PDF/RTF export), `MarkdownTextView` (preview), `ExportManager` (DOCX export), and `PrintManager` (print). This replaced four independently drifting inline-formatting implementations with a single one.
 - `PreviewResources.swift` / `ImageQueue.swift`: what the preview loads and when it rebuilds for it (see "The preview asks once" below).
+- `WebRenderer.swift`: formulas (KaTeX) and diagrams (Mermaid) as pictures, photographed off two hidden pages (see "Formulas and diagrams" below).
 - `MarkdownTextView.swift` (NSViewRepresentable): Consumes `MarkdownParser`'s block-level `[Element]`s (and `InlineMarkdown` for inline formatting) to build NSAttributedString for NSTextView rendering. Handles headings, paragraphs, lists, code blocks (with syntax highlighting via SyntaxHighlighter), tables, blockquotes, images, frontmatter.
 - `SourceEditorView.swift` (NSViewRepresentable): Editable NSTextView counterpart shown in Source and Split view modes, with its own markdown syntax highlighting for the raw source — separate from the preview/export pipeline above.
 
 **Note:** `MarkdownView.swift` was removed as dead code. The active preview renderer is `MarkdownTextView.swift`; the active editor is `SourceEditorView.swift`.
+
+### Formulas and diagrams
+
+`WebRenderer` lays each one out in a hidden `WKWebView` and photographs it (`photograph(_:of:)`). `WebRendererTests` runs the real pages with stand-ins for KaTeX and Mermaid, which need no network. What to keep in mind:
+
+- **No canvas.** WebKit does not let a page read a canvas back after HTML was drawn on it, and the labels of flowcharts, class, state and most other diagrams are HTML. That is why only sequence diagrams and a few others used to render. Turning HTML labels off (`htmlLabels: false`) is no way out: some diagrams ignore it, and `<b>` in a label shows as text.
+- **The view grows, the layout does not.** A photo holds only what lies inside the view, so the view is made as large as the content. The content has a fixed width in CSS (`pageSize`), or one large diagram would change the layout of the next.
+- **Fonts first.** A photo is kept, so a glyph whose font had not arrived would be missing for good. The KaTeX page waits for each font once, for at most `fontPatience`.
+- **Hidden pages sleep.** WebKit suspends a page that is in no window after about three seconds, timers included. `inactiveSchedulingPolicy = .none` prevents it (macOS 14 and later).
+- **Transparent, and drawn for one appearance.** `isDark` is part of the key of every formula and diagram. The preview takes it from `NSApp.effectiveAppearance`, and so do code blocks and raw HTML; therefore `SettingsManager` sets `NSApp.appearance` (`preferredColorScheme` alone changes only the window), and `styleKey` contains the appearance, so that a switch rebuilds. Exports ask for dark glyphs and put white behind them. A diagram that chooses a theme of the opposite kind is given the background of that theme.
 
 ### Export System
 
@@ -118,7 +129,7 @@ Each of these closed a Claude Security finding (November–December 2026) and ha
 - **The updater installs what it verified, and nothing else of the image.** `UpdateInstaller` writes the bundle anew in a fresh private folder: names, contents and link targets come from the DMG; permissions (0755 throughout), flags, ACLs and attributes never do. The `.app` must be a real directory (not a symlink) of bounded size. The staged copy is verified again and then exchanged with the installed app in one step (`RENAME_SWAP`), so there is a complete app at every moment. Attributes are not copied, so a release must not contain code whose signature lives in extended attributes (signed scripts).
 - **`hdiutil` is not trusted to finish.** Its output is read while it runs, and both output and time are limited; an image with a long licence used to fill the pipe and hang the update sheet. Whatever happened, everything attached for our image path is detached, and the sheet ends at a stage with a working button.
 - **One image resolver.** `MarkdownParser.resolveLocalImage` is the only path → file rule. The preview, raw HTML blocks (`PreviewHTMLBlock`), PDF/RTF (`attributedStringImageSource`) and DOCX all use it, so an export can never embed a file the preview did not show. Frontmatter values export as plain text.
-- **Raw HTML in the preview is sanitized.** A markdown HTML block reaches AppKit's importer only through `PreviewHTMLBlock.prepare`: `EmailHTMLSanitizer`, with checked local images read and inlined as `data:`. All blocks of one build share one `ImageBudget`; past it, images show as placeholders. The importer runs synchronously on the main thread and would otherwise fetch remote, `file:` and device URLs. Email bodies are already sanitizer output and go to the importer unchanged; never post-process them.
+- **Raw HTML in the preview is sanitized.** A markdown HTML block reaches AppKit's importer only through `PreviewHTMLBlock.prepare`: `EmailHTMLSanitizer`, with checked local images read and inlined as `data:`. All blocks of one build share one `ImageBudget`; past it, images show as placeholders. The importer runs synchronously on the main thread and would otherwise fetch remote, `file:` and device URLs. Email bodies are already sanitizer output and go to the importer unchanged; never post-process them. The importer ignores the size an `<img>` asks for, so `ImportedPictures` sets it on the imported attachments and only reads the HTML.
 - **Only regular files.** Every open and read of a user's file goes through `RegularFile`: a non-blocking open, the type checked on the descriptor, and the bytes read from that same descriptor, up to a limit. A FIFO named `*.md` blocked `open(2)` forever, and a check by path can be raced. This includes `FileWatcher` and Quick Look.
 - **One way to write.** Every write to a path the user or a document names goes through `FileDestination`: the finished file takes the place of the directory entry, and a symbolic link is replaced, never followed. An open document remembers the file its path led to when it was loaded; if the path leads elsewhere later, a save asks and names the real target, and auto-save writes nothing.
 - **Every image passes `DocumentImage`.** It reads only headers and refuses any frame, page or embedded SVG picture past `ImageLimits` before something decodes it: a few KB can declare gigapixels. Preview, exports and downloads share it, and the sanitizer uses `ImageLimits` directly. Do not call `NSImage(contentsOf:)` or `NSImage(data:)` on anything from a document.
@@ -126,7 +137,7 @@ Each of these closed a Claude Security finding (November–December 2026) and ha
 - **Downloads are bounded.** `BoundedFetcher` limits size after decompression, total time and concurrency. Remote images and the update check use it; `ReleaseInfo` parses the response off the main thread and cuts release notes before any clean-up.
 - **Document numbers do not overflow.** An ordered-list number has at most nine digits (`MarkdownParser.maxListNumber`); a longer one is text. Counting goes through `listNumber(after:start:)`, which saturates. `FuzzyMatcher` compares and indexes the original characters, never offsets from a `lowercased()` copy.
 - **No quadratic parsing.** HTML-block balance uses the incremental `HTMLBalanceScanner`. The inline tokenizer's bracket searches are memoized (`ForwardFinder`), and a failed closer search is remembered per delimiter (`DelimiterMemo`). The editor's link regex excludes its own openers and newlines. Syntax highlighting skips lines over `SyntaxHighlighter.maxHighlightedLineLength`. Quick Look rewrites display-math carriers in one forward pass and falls back to plain source past `maxPostProcessedHTMLBytes`.
-- **Bounded rendering.** Tables past `TableLimits` (in `MarkdownParser.swift`) become plain rows in every grid renderer: the preview, DOCX, and the HTML that PDF/RTF import. KaTeX runs with `maxSize`/`maxExpand`, and `RenderBounds` caps snapshot rects, the Mermaid canvas and decoded bitmaps. Every image cached by `ImageQueue` carries `RenderBounds.byteCost`, so the byte limits evict, and `PreviewResources.maxBytes` caps what one document keeps. Each `WebRenderer` request has an id the page echoes; a result for any other id is dropped, and the completion slot is cleared before the completion runs.
+- **Bounded rendering.** Tables past `TableLimits` (in `MarkdownParser.swift`) become plain rows in every grid renderer: the preview, DOCX, and the HTML that PDF/RTF import. KaTeX runs with `maxSize`/`maxExpand`, and `RenderBounds` caps the pictures of formulas and diagrams (a larger diagram is scaled down) and decoded bitmaps. Every image cached by `ImageQueue` carries `RenderBounds.byteCost`, so the byte limits evict, and `PreviewResources.maxBytes` caps what one document keeps. Each `WebRenderer` request has an id the page echoes; a result for any other id is dropped, and the completion slot is cleared before the completion runs.
 
 ### Quick Look Extension
 
@@ -170,6 +181,7 @@ zMD/
 ├── DocumentImage.swift      # An image file that passed them, for preview and exports
 ├── PreviewResources.swift   # What the shown document loaded; when to rebuild for it
 ├── ImageQueue.swift         # Downloads, diagrams and math: one job per key
+├── WebRenderer.swift        # KaTeX and Mermaid: formulas and diagrams as pictures
 ├── BoundedFetcher.swift     # Downloads with size, time and concurrency limits
 ├── ReleaseInfo.swift        # Parses the GitHub release for the update check
 ├── UpdateInstaller.swift    # Disk image → verified copy → /Applications
@@ -208,6 +220,7 @@ The app currently ships **un-sandboxed** (direct `.dmg` distribution, not Mac Ap
 
 - Quick Look previews (sandboxed, no network): Mermaid/KaTeX show as source text; relative and remote images do not load
 - Email viewing: remote images are blocked with no "load remote content" action yet; attachments are listed but cannot be saved; nested `.msg` attachments are not rendered
+- RTF export leaves out pictures and formulas: AppKit writes no attachments to plain RTF
 - Raw HTML blocks in markdown are sanitized like email: remote images, scripts, forms and non-web links (e.g. `<a href="other.md">`) inside raw HTML do not render or click; local images do
 - Very long code lines (over 2,000 characters) and very large tables (over 64 columns or 20,000 cells) render plain
 - Images/diagrams are sized once at build time, so one wider than a very narrow pane still overflows (text reflows; attachments don't)

@@ -16,6 +16,12 @@ class WebRenderer: NSObject {
     private var mermaidReady = false
     private var katexReady = false
 
+    nonisolated struct Diagram: Hashable {
+        let code: String
+        /// Light lines and labels for a dark background.
+        let isDark: Bool
+    }
+
     nonisolated struct Math: Hashable {
         let latex: String
         let displayMode: Bool
@@ -25,9 +31,9 @@ class WebRenderer: NSObject {
 
     /// Diagrams by their source. Each page renders one thing at a time, and a render that has
     /// started runs to its end (or into the watchdog).
-    private(set) lazy var mermaid = ImageQueue<String>(maxRunning: 1, countLimit: Cache.diagramCountLimit,
-                                                       byteLimit: Cache.diagramByteLimit) { [weak self] code, done in
-        self?.renderMermaid(code, completion: done)
+    private(set) lazy var mermaid = ImageQueue<Diagram>(maxRunning: 1, countLimit: Cache.diagramCountLimit,
+                                                        byteLimit: Cache.diagramByteLimit) { [weak self] diagram, done in
+        self?.renderMermaid(diagram, completion: done)
         return nil
     }
     private(set) lazy var math = ImageQueue<Math>(maxRunning: 1, countLimit: Cache.diagramCountLimit,
@@ -38,18 +44,47 @@ class WebRenderer: NSObject {
 
     private typealias Completion = @MainActor (LoadedImage?) -> Void
     /// The render that waits for its page to load.
-    private var waitingMermaid: (code: String, completion: Completion)?
+    private var waitingMermaid: (diagram: Diagram, completion: Completion)?
     private var waitingMath: (math: Math, completion: Completion)?
 
-    private override init() {
+    /// The markup that loads each page's library, and the configuration of the web views.
+    private let mermaidLibrary: String
+    private let katexLibrary: String
+    private let configuration: () -> WKWebViewConfiguration
+
+    private static let mermaidFromCDN = """
+        <script src="\(CDN.mermaidJS)" integrity="\(CDN.mermaidJSIntegrity)" crossorigin="anonymous"></script>
+        """
+    private static let katexFromCDN = """
+        <link rel="stylesheet" href="\(CDN.katexCSS)" integrity="\(CDN.katexCSSIntegrity)" crossorigin="anonymous">
+        <script src="\(CDN.katexJS)" integrity="\(CDN.katexJSIntegrity)" crossorigin="anonymous"></script>
+        """
+
+    /// `nil` loads the library from the CDN. Tests bring stand-ins, which need no network.
+    init(mermaidLibrary: String? = nil, katexLibrary: String? = nil,
+         configuration: @escaping () -> WKWebViewConfiguration = { WKWebViewConfiguration() }) {
+        self.mermaidLibrary = mermaidLibrary ?? Self.mermaidFromCDN
+        self.katexLibrary = katexLibrary ?? Self.katexFromCDN
+        self.configuration = configuration
         super.init()
+    }
+
+    private func pageConfiguration(messages: String...) -> WKWebViewConfiguration {
+        let config = configuration()
+        let userContentController = WKUserContentController()
+        messages.forEach { userContentController.add(self, name: $0) }
+        config.userContentController = userContentController
+        // These pages are never in a window. By default WebKit suspends such a page after about
+        // three seconds, and a render that was waiting for a font or a timer ended in the watchdog.
+        if #available(macOS 14.0, *) { config.preferences.inactiveSchedulingPolicy = .none }
+        return config
     }
 
     // MARK: - Mermaid
 
-    private func renderMermaid(_ code: String, completion: @escaping Completion) {
+    private func renderMermaid(_ diagram: Diagram, completion: @escaping Completion) {
         guard mermaidReady, let webView = mermaidWebView else {
-            waitingMermaid = (code, completion)
+            waitingMermaid = (diagram, completion)
             setupMermaidWebView()
             return
         }
@@ -58,7 +93,7 @@ class WebRenderer: NSObject {
         // template literal. The old `replacingOccurrences` escaping matched by grapheme, so a
         // `${` followed by a combining mark stayed raw and opened a live substitution that ran
         // attacker code in this web view (security finding, 2026-11).
-        guard let codeLiteral = Self.javaScriptStringLiteral(code) else { return completion(nil) }
+        guard let codeLiteral = Self.javaScriptStringLiteral(diagram.code) else { return completion(nil) }
         let id = makeRenderID()
         activeMermaid.start(id: id, callback: completion)
         startWatchdog(for: .mermaid, id: id)
@@ -70,7 +105,7 @@ class WebRenderer: NSObject {
         // early, overwrote the active completion with the next item's closure, and delivered one
         // diagram's PNG to the wrong item. With `void`, this completion only fires on a genuine
         // JS error.
-        webView.evaluateJavaScript("void renderMermaid(\(id), \(codeLiteral))") { [weak self] _, error in
+        webView.evaluateJavaScript("void renderMermaid(\(id), \(codeLiteral), \(diagram.isDark))") { [weak self] _, error in
             if error != nil {
                 // Genuine error: fail this request (only if it is still the active one). A late
                 // mermaidResult for it then carries a stale id.
@@ -82,97 +117,72 @@ class WebRenderer: NSObject {
     private func setupMermaidWebView() {
         guard mermaidWebView == nil else { return }
 
-        let config = WKWebViewConfiguration()
-        let userContentController = WKUserContentController()
-        userContentController.add(self, name: "mermaidReady")
-        userContentController.add(self, name: "mermaidResult")
-        config.userContentController = userContentController
-
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+        let config = pageConfiguration(messages: "mermaidReady", "mermaidResult")
+        let webView = WKWebView(frame: NSRect(origin: .zero, size: Self.pageSize), configuration: config)
         webView.navigationDelegate = self
+        configureTransparentBackground(for: webView)
         mermaidWebView = webView
 
         let html = """
         <!DOCTYPE html>
         <html><head>
-        <script src="\(CDN.mermaidJS)" integrity="\(CDN.mermaidJSIntegrity)" crossorigin="anonymous"></script>
+        \(mermaidLibrary)
         <style>
-            body { background: white; margin: 0; padding: 16px; }
+            html, body { background: transparent; }
+            /* Diagrams are fitted to this width, not to the view: see photograph(_:of:). */
+            body { margin: 0; padding: 16px; width: \(Int(Self.pageSize.width) - 32)px; }
             .container { font-family: -apple-system, sans-serif; }
         </style>
         </head><body>
         <script>
-            // L5: post mermaidReady from window.onload (which fires even when the CDN <script>
-            // fails to load — offline or SRI mismatch), and guard mermaid.initialize. Previously
-            // a top-level `mermaid.initialize(...)` threw ReferenceError when the script failed,
-            // aborting this block before postMessage, so mermaidReady never posted and the Swift
-            // side waited with "Rendering diagram..." stuck forever.
-            // When mermaid is undefined, renderMermaid's await below throws and is caught, posting
-            // an ERROR result so the queued item completes (as nil) instead of hanging.
+            // L5: post mermaidReady from window.onload, which fires even when the CDN <script>
+            // fails to load (offline or SRI mismatch). When mermaid is undefined, renderMermaid
+            // throws and catches a ReferenceError, posting an ERROR result so the queued item
+            // completes (as nil) instead of hanging.
             window.onload = function() {
-                try {
-                    if (typeof mermaid !== 'undefined') {
-                        mermaid.initialize({ startOnLoad: false, theme: 'default' });
-                    }
-                } catch (e) {}
                 window.webkit.messageHandlers.mermaidReady.postMessage('ready');
             };
 
             // Every result carries the request id Swift passed in, so a late result (after the
-            // watchdog gave up on it) can never complete another item. Each render gets its own
-            // container and Mermaid element id, so overlapping renders never read each other's
-            // SVG. The canvas is capped at MAX_DIM per side and MAX_AREA pixels whatever size the
-            // diagram lays out at: a larger diagram is scaled down, an absurd one is refused.
-            const MAX_DIM = \(Int(RenderBounds.maxCanvasDimension));
-            const MAX_AREA = \(Int(RenderBounds.maxCanvasArea));
-            const MIN_SCALE = \(RenderBounds.minCanvasScale);
-            async function renderMermaid(id, code) {
-                const container = document.createElement('div');
-                container.className = 'container';
-                document.body.appendChild(container);
-                const finish = function(msg) {
-                    container.remove();
+            // watchdog gave up on it) can never complete another item. The page shows one diagram
+            // at a time, for Swift to photograph, and a render that comes too late leaves it alone.
+            let current = 0;
+            async function renderMermaid(id, code, isDark) {
+                const post = function(msg) {
                     msg.id = id;
                     window.webkit.messageHandlers.mermaidResult.postMessage(JSON.stringify(msg));
                 };
+                current = id;
                 try {
+                    const theme = isDark ? 'dark' : 'default';
+                    mermaid.initialize({ startOnLoad: false, theme: theme });
                     const { svg } = await mermaid.render('diagram-' + id, code);
+                    if (current !== id) { post({ error: 'superseded' }); return; }
+                    const container = document.createElement('div');
+                    container.className = 'container';
                     container.innerHTML = svg;
+                    document.body.replaceChildren(container);
+
+                    // A diagram that chose its own theme is made for the background of that theme.
+                    // If that is a light one and the page is dark, or the other way round, the
+                    // diagram brings it along: nobody could read its lines and labels otherwise.
+                    const own = mermaid.mermaidAPI.getConfig();
+                    if (own.theme !== theme) {
+                        container.style.backgroundColor = own.themeVariables.background;
+                        const [r, g, b] = getComputedStyle(container).backgroundColor.match(/[0-9.]+/g);
+                        const isMadeForDark = 0.299 * r + 0.587 * g + 0.114 * b < 128;
+                        if (isMadeForDark === isDark) container.style.backgroundColor = '';
+                    }
 
                     // Wait for rendering
                     await new Promise(r => setTimeout(r, 100));
-
-                    // Convert SVG to canvas to get PNG
+                    if (!container.isConnected) { post({ error: 'superseded' }); return; }
                     const svgEl = container.querySelector('svg');
-                    if (!svgEl) { finish({ error: 'no svg' }); return; }
-
-                    const bbox = svgEl.getBoundingClientRect();
-                    const w = bbox.width, h = bbox.height;
-                    if (!(isFinite(w) && isFinite(h) && w > 0 && h > 0)) { finish({ error: 'empty' }); return; }
-                    const scale = Math.min(2, MAX_DIM / w, MAX_DIM / h, Math.sqrt(MAX_AREA / (w * h)));
-                    if (!(scale >= MIN_SCALE)) { finish({ error: 'too large' }); return; }
-                    const canvas = document.createElement('canvas');
-                    canvas.width = Math.max(1, Math.floor(w * scale));
-                    canvas.height = Math.max(1, Math.floor(h * scale));
-                    const ctx = canvas.getContext('2d');
-                    ctx.scale(scale, scale);
-
-                    const svgData = new XMLSerializer().serializeToString(svgEl);
-                    const svgBlob = new Blob([svgData], { type: 'image/svg+xml;charset=utf-8' });
-                    const url = URL.createObjectURL(svgBlob);
-                    const img = new Image();
-                    img.onload = function() {
-                        ctx.drawImage(img, 0, 0);
-                        URL.revokeObjectURL(url);
-                        finish({ data: canvas.toDataURL('image/png') });
-                    };
-                    img.onerror = function() {
-                        URL.revokeObjectURL(url);
-                        finish({ error: 'image' });
-                    };
-                    img.src = url;
+                    if (!svgEl) { post({ error: 'no svg' }); return; }
+                    const r = svgEl.getBoundingClientRect();
+                    post({ x: r.left, y: r.top, w: r.width, h: r.height });
                 } catch(e) {
-                    finish({ error: String(e && e.message) });
+                    post({ error: String(e && e.message) });
                 }
             }
         </script>
@@ -319,33 +329,20 @@ class WebRenderer: NSObject {
     private func setupKatexWebView() {
         guard katexWebView == nil else { return }
 
-        let config = WKWebViewConfiguration()
-        let userContentController = WKUserContentController()
-        userContentController.add(self, name: "katexReady")
-        userContentController.add(self, name: "katexResult")
-        config.userContentController = userContentController
-
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 400), configuration: config)
+        let config = pageConfiguration(messages: "katexReady", "katexResult")
+        let webView = WKWebView(frame: NSRect(origin: .zero, size: Self.pageSize), configuration: config)
         webView.navigationDelegate = self
         configureTransparentBackground(for: webView)
         katexWebView = webView
 
-        // Why takeSnapshot instead of canvas/toDataURL: the previous implementation rendered
-        // KaTeX into a container, wrapped container.outerHTML in <svg><foreignObject>, drew the
-        // SVG onto a canvas, and called toDataURL. That path silently fails in WebKit because
-        // (a) the foreignObject doesn't inherit the page's <link>'d KaTeX CSS, and (b) drawing
-        // SVG with foreignObject onto a canvas taints the canvas, so toDataURL throws — the
-        // throw escapes the JS try/catch, no message ever posts back, and the Swift placeholder
-        // stays on screen forever. Instead: JS just renders KaTeX (with proper CSS applied) and
-        // posts back the container's bounding rect. Swift uses WKWebView.takeSnapshot to capture
-        // that rect, which respects all loaded CSS and works reliably.
         let html = """
         <!DOCTYPE html>
         <html><head>
-        <link rel="stylesheet" href="\(CDN.katexCSS)" integrity="\(CDN.katexCSSIntegrity)" crossorigin="anonymous">
-        <script src="\(CDN.katexJS)" integrity="\(CDN.katexJSIntegrity)" crossorigin="anonymous"></script>
+        \(katexLibrary)
         <style>
             html, body { background: transparent; margin: 0; padding: 0; }
+            /* Formulas wrap at this width, not at that of the view: see photograph(_:of:). */
+            body { width: \(Int(Self.pageSize.width))px; }
             /* color is set per-render via JS based on the user's current macOS appearance */
             .container { display: inline-block; padding: 1px 2px; font-size: 14px; }
         </style>
@@ -354,6 +351,23 @@ class WebRenderer: NSObject {
             window.onload = function() {
                 window.webkit.messageHandlers.katexReady.postMessage('ready');
             };
+
+            // A formula is kept as a picture, so a glyph whose font is still on its way would be
+            // missing from it for good. Each font is waited for once, for a few seconds: after
+            // that WebKit draws its glyphs in another one.
+            const fontWaits = new Map();
+            function fontsArrived() {
+                const waits = [];
+                document.fonts.forEach(function(font) {
+                    if (font.status !== 'loading') return;
+                    if (!fontWaits.has(font)) {
+                        const patience = new Promise(function(resolve) { setTimeout(resolve, \(Self.fontPatience)); });
+                        fontWaits.set(font, Promise.race([font.loaded, patience]).catch(function() {}));
+                    }
+                    waits.push(fontWaits.get(font));
+                });
+                return Promise.all(waits);
+            }
 
             // Results carry the request id (see renderMermaid). Only one container exists at a
             // time: a new render removes the old one, so a superseded render measures nothing.
@@ -376,14 +390,16 @@ class WebRenderer: NSObject {
                         maxSize: \(RenderBounds.katexMaxSizeEm),
                         maxExpand: \(RenderBounds.katexMaxExpand)
                     });
+                    // Laying out the formula is what starts the download of its fonts.
+                    container.getBoundingClientRect();
                     // setTimeout instead of requestAnimationFrame — RAF callbacks don't fire in
                     // headless WKWebViews (no display loop). 16ms is enough for layout/font-metric
                     // calculations to settle.
-                    setTimeout(function() {
+                    fontsArrived().then(function() { setTimeout(function() {
                         if (!container.isConnected) { post({ error: 'superseded' }); return; }
                         const r = container.getBoundingClientRect();
                         post({ x: r.left, y: r.top, w: r.width, h: r.height });
-                    }, 16);
+                    }, 16); });
                 } catch(e) {
                     post({ error: String(e && e.message) });
                 }
@@ -394,14 +410,20 @@ class WebRenderer: NSObject {
         webView.loadHTMLString(html, baseURL: nil)
     }
 
+    /// Milliseconds. Longer than WebKit hides text whose font is loading (3 seconds), and well
+    /// within the watchdog's time.
+    private static let fontPatience = 5_000
+
     private func configureTransparentBackground(for webView: WKWebView) {
         // Make snapshots transparent. `underPageBackgroundColor` is public; the older
-        // `drawsBackground` switch is private, so only touch it if the selector exists.
+        // `drawsBackground` switch is private, so only touch it if the selector exists. Its setter
+        // starts with an underscore: a check for `setDrawsBackground:` never found it, and every
+        // formula stood in a white box.
         if #available(macOS 12.0, *) {
             webView.underPageBackgroundColor = .clear
         }
 
-        if webView.responds(to: NSSelectorFromString("setDrawsBackground:")) {
+        if webView.responds(to: NSSelectorFromString("_setDrawsBackground:")) {
             webView.setValue(false, forKey: "drawsBackground")
         }
     }
@@ -409,12 +431,35 @@ class WebRenderer: NSObject {
     /// The request whose result the KaTeX page is expected to post next.
     private var activeKatex = ActiveRender<Completion>()
 
-    // MARK: - Base64 Decode Helper
+    // MARK: - Taking the picture
 
-    private func imageFromBase64DataURL(_ dataURL: String) -> LoadedImage? {
-        guard dataURL.hasPrefix("data:image/png;base64,") else { return nil }
-        let base64 = String(dataURL.dropFirst("data:image/png;base64,".count))
-        return Data(base64Encoded: base64).flatMap { DocumentImage($0)?.loaded() }
+    /// The size of the pages. Their content is laid out for this width, however large the view gets.
+    private static let pageSize = NSSize(width: 800, height: 600)
+
+    /// A picture of `rect` in the page, with as many pixels per point as the screen has unless
+    /// `pixelsPerPoint` says otherwise. WebKit leaves out what lies outside the view, so the view
+    /// grows to hold it all.
+    ///
+    /// Why not a canvas: WebKit does not let a page read one back (`toDataURL` throws) after an SVG
+    /// with HTML in it was drawn there. KaTeX writes HTML, and so do most diagrams for their labels.
+    private func photograph(_ rect: CGRect, of webView: WKWebView, pixelsPerPoint: Double? = nil, completion: @escaping @MainActor (NSImage?) -> Void) {
+        webView.setFrameSize(NSSize(width: max(Self.pageSize.width, rect.maxX.rounded(.up)),
+                                    height: max(Self.pageSize.height, rect.maxY.rounded(.up))))
+        let configuration = WKSnapshotConfiguration()
+        configuration.rect = rect
+        if let pixelsPerPoint {
+            // Asked for in points of the screen, which have one or two pixels each.
+            configuration.snapshotWidth = NSNumber(value: rect.width * pixelsPerPoint / (NSScreen.main?.backingScaleFactor ?? 2))
+        }
+        webView.takeSnapshot(with: configuration) { image, _ in completion(image) }
+    }
+
+    /// The picture as a PNG file, which takes far less memory than the bitmap. Its size in points
+    /// is its size in pixels.
+    private static func compressed(_ image: NSImage) -> LoadedImage? {
+        image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            .flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+            .flatMap { DocumentImage($0)?.loaded() }
     }
 }
 
@@ -435,12 +480,21 @@ extension WebRenderer: WKScriptMessageHandler {
             mermaidReady = true
             guard let waiting = waitingMermaid else { return }
             waitingMermaid = nil
-            renderMermaid(waiting.code, completion: waiting.completion)
+            renderMermaid(waiting.diagram, completion: waiting.completion)
 
         case "mermaidResult":
             guard let message = RenderMessage.decode(bodyString), activeMermaid.id == message.id else { return }
-            let image = message.error == nil ? message.data.flatMap(imageFromBase64DataURL) : nil
-            takeCompletion(for: .mermaid, id: message.id)?(image)
+            let id = message.id
+            guard let rect = message.rect, let webView = mermaidWebView,
+                  let scale = RenderBounds.diagramScale(width: rect.width, height: rect.height) else {
+                takeCompletion(for: .mermaid, id: id)?(nil)
+                return
+            }
+            // The watchdog keeps running until the picture comes back, and the completion is
+            // taken by id then, so a picture that outlives its request completes nothing.
+            photograph(rect, of: webView, pixelsPerPoint: scale) { [weak self] image in
+                self?.takeCompletion(for: .mermaid, id: id)?(image.flatMap(Self.compressed))
+            }
 
         case "katexReady":
             katexReady = true
@@ -450,19 +504,13 @@ extension WebRenderer: WKScriptMessageHandler {
 
         case "katexResult":
             guard let message = RenderMessage.decode(bodyString), activeKatex.id == message.id else { return }
-            guard message.error == nil,
-                  let x = message.x, let y = message.y, let w = message.w, let h = message.h,
-                  let rect = RenderBounds.snapshotRect(x: x, y: y, width: w, height: h),
-                  let webView = katexWebView else {
-                takeCompletion(for: .katex, id: message.id)?(nil)
+            let id = message.id
+            guard let layout = message.rect, let webView = katexWebView,
+                  let rect = RenderBounds.snapshotRect(x: layout.minX, y: layout.minY, width: layout.width, height: layout.height) else {
+                takeCompletion(for: .katex, id: id)?(nil)
                 return
             }
-            // The watchdog keeps running until the snapshot comes back, and the completion is
-            // taken by id then, so a snapshot that outlives its request completes nothing.
-            let snapshotConfig = WKSnapshotConfiguration()
-            snapshotConfig.rect = rect
-            let id = message.id
-            webView.takeSnapshot(with: snapshotConfig) { [weak self] image, _ in
+            photograph(rect, of: webView) { [weak self] image in
                 let accepted = image.flatMap {
                     RenderBounds.acceptsBitmap($0) ? LoadedImage(image: $0, bytes: RenderBounds.byteCost(of: $0)) : nil
                 }
@@ -520,16 +568,20 @@ nonisolated struct ActiveRender<Callback> {
     }
 }
 
-/// A message posted by the Mermaid or KaTeX page: the request id plus a PNG data URL (Mermaid),
-/// a rect to snapshot (KaTeX) or an error.
+/// A message posted by the Mermaid or KaTeX page: the request id plus the rect to photograph or an
+/// error.
 nonisolated struct RenderMessage: Decodable, Equatable {
     let id: Int
-    var data: String?
     var error: String?
     var x: Double?
     var y: Double?
     var w: Double?
     var h: Double?
+
+    var rect: CGRect? {
+        guard error == nil, let x, let y, let w, let h else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
 
     static func decode(_ body: String) -> RenderMessage? {
         guard let data = body.data(using: .utf8) else { return nil }
@@ -539,7 +591,7 @@ nonisolated struct RenderMessage: Decodable, Equatable {
 
 /// Upper bounds on what one math or diagram render may allocate. The layout comes from the
 /// document, so without these a few hundred em of rules or a huge diagram asked WebKit for a
-/// snapshot or canvas of any size (security finding, 2026-12).
+/// picture of any size (security finding, 2026-12).
 nonisolated enum RenderBounds {
     /// KaTeX: user-specified sizes are capped at this many em, macro expansion at this count.
     static let katexMaxSizeEm = 20
@@ -547,11 +599,18 @@ nonisolated enum RenderBounds {
     /// KaTeX snapshot rect, in points.
     static let maxSnapshotDimension: Double = 4096
     static let maxSnapshotArea: Double = 2048 * 2048
-    /// Mermaid canvas, in pixels. Larger diagrams are scaled down to fit; one that would need a
-    /// scale below `minCanvasScale` is refused.
-    static let maxCanvasDimension: Double = 8192
-    static let maxCanvasArea: Double = 4096 * 4096
-    static let minCanvasScale = 0.1
+    /// The picture of a diagram, in pixels. Larger diagrams are scaled down to fit.
+    static let maxDiagramDimension: Double = 8192
+    static let maxDiagramArea: Double = 4096 * 4096
+    static let minDiagramScale = 0.1
+
+    /// Pixels per point for the picture of a diagram with this layout: two, or fewer to fit. Nil when
+    /// the layout is empty or not finite, or when the picture would be too small to read.
+    static func diagramScale(width: Double, height: Double) -> Double? {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        let scale = min(2, maxDiagramDimension / width, maxDiagramDimension / height, (maxDiagramArea / (width * height)).squareRoot())
+        return scale >= minDiagramScale ? scale : nil
+    }
 
     /// The snapshot rect for a KaTeX layout, or nil when it is empty, not finite, or too large.
     static func snapshotRect(x: Double, y: Double, width: Double, height: Double) -> CGRect? {

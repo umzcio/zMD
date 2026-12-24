@@ -156,7 +156,7 @@ extension ImageQueue where Key == URL {
 /// Where the preview gets the images that take a while. Tests put others in their place.
 struct ImageSources {
     var remote: ImageQueue<URL>
-    var mermaid: ImageQueue<String>
+    var mermaid: ImageQueue<WebRenderer.Diagram>
     var math: ImageQueue<WebRenderer.Math>
 
     static var shared = ImageSources(remote: .downloads(), mermaid: WebRenderer.shared.mermaid, math: WebRenderer.shared.math)

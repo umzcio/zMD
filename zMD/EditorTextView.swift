@@ -328,8 +328,7 @@ class EditorTextView: NSTextView {
             (#"^- \[[ xX]\] (.+)$"#, { _ in .marker("- [ ] ") }),
             // Unordered list: - or * or +
             (#"^([-*+]) (.+)$"#, { match in
-                let marker = String(match.dropFirst().prefix(1))
-                return .marker("\(marker) ")
+                .marker("\(match.prefix(1)) ")
             }),
             // Ordered list: 1. — unless the number cannot be read (digits outside ASCII), or the
             // next one would be too long to be a list marker.

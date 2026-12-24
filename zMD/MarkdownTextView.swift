@@ -67,8 +67,11 @@ struct MarkdownTextView: NSViewRepresentable {
         self.onToggleTask = onToggleTask
     }
 
-    /// Everything besides content + zoom that changes what gets built.
-    private var styleKey: String { "\(fontStyle.rawValue)-\(contentWidth.rawValue)" }
+    /// Everything besides content + zoom that changes what gets built. The appearance does: code
+    /// and raw HTML have fixed colors in them, formulas and diagrams are pictures.
+    private var styleKey: String { "\(fontStyle.rawValue)-\(contentWidth.rawValue)-\(isDark ? "d" : "l")" }
+
+    private var isDark: Bool { NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
 
     func makeNSView(context: Context) -> NSScrollView {
         // PreviewTextView (bottom of this file) so the text column can be positioned
@@ -790,12 +793,8 @@ struct MarkdownTextView: NSViewRepresentable {
         var builder = self
         (builder.resources, builder.htmlImages) = (resources, htmlImages)
 
-        // Manage element cache — invalidate on zoom, font, OR appearance change. H4: code-block
-        // and html-block renderers bake resolved RGB into the cached fragment, so toggling system
-        // theme without an edit served stale colors from the cache. Including the resolved
-        // appearance in the cache key forces a rebuild on theme flip.
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let zoomKey = "\(zoomLevel)-\(styleKey)-\(isDark ? "d" : "l")"
+        // Manage element cache — invalidate on zoom, font, OR appearance change.
+        let zoomKey = "\(zoomLevel)-\(styleKey)"
         if coordinator.lastZoomKey != zoomKey {
             coordinator.elementCache.removeAll()
             coordinator.lastZoomKey = zoomKey
@@ -1072,8 +1071,7 @@ struct MarkdownTextView: NSViewRepresentable {
         let blockStart = result.length
 
         // Code block background color - adapt to current appearance
-        let isDarkMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let codeBackground = isDarkMode
+        let codeBackground = isDark
             ? NSColor(calibratedWhite: 0.12, alpha: 1.0)
             : NSColor(calibratedWhite: 0.95, alpha: 1.0)
 
@@ -1410,7 +1408,7 @@ struct MarkdownTextView: NSViewRepresentable {
     // MARK: - Mermaid & Math
 
     private func appendMermaidBlock(code: String, to result: NSMutableAttributedString) {
-        switch resources?.state(of: .mermaid(code)) {
+        switch resources?.state(of: .mermaid(WebRenderer.Diagram(code: code, isDark: isDark))) {
         case .ready(let image)? where appendBlockImage(image, to: result):
             break
         case .loading?:
@@ -1464,14 +1462,12 @@ struct MarkdownTextView: NSViewRepresentable {
 
     /// What to ask the renderer for, with glyphs that show up in the current appearance.
     private func math(_ latex: String, displayMode: Bool) -> WebRenderer.Math {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return WebRenderer.Math(latex: latex, displayMode: displayMode, isDark: isDark)
+        WebRenderer.Math(latex: latex, displayMode: displayMode, isDark: isDark)
     }
 
     // MARK: - HTML Block Support
 
     private func appendHTMLBlock(html: String, to result: NSMutableAttributedString) {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let textColor = isDark ? "#e0e0e0" : "#1a1a1a"
         let bgColor = isDark ? "#1e1e1e" : "#ffffff"
         let linkColor = isDark ? "#6cb4ee" : "#0066cc"
@@ -1531,6 +1527,7 @@ struct MarkdownTextView: NSViewRepresentable {
             if let url, PreviewLinkPolicy.keepsLink(url, documentURL: baseURL) { return }
             imported.removeAttribute(.link, range: range)
         }
+        ImportedPictures.resize(in: imported, html: resolvedHTML, column: contentWidth.attachmentMaxWidth)
         result.append(imported)
         // Ensure trailing newline
         if !imported.string.hasSuffix("\n") {
@@ -2169,6 +2166,72 @@ nonisolated enum PreviewLinkPolicy {
     static func defaultFileExists(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+}
+
+// MARK: - Pictures in imported HTML
+
+/// AppKit's importer shows every picture at its natural size, whatever its tag says. This gives
+/// each one the size the tag asks for, within the width of the column.
+enum ImportedPictures {
+    private struct Tag {
+        var width: String?, height: String?
+    }
+
+    /// `html` is what was imported: `EmailHTMLSanitizer` output, which is read here and not changed.
+    static func resize(in text: NSAttributedString, html: String, column: CGFloat) {
+        // The importer leaves out hidden pictures, so the n-th attachment need not belong to the
+        // n-th tag. It keeps the bytes of the ones it shows.
+        var tags = tagsByPicture(html)
+        guard !tags.isEmpty else { return }
+        text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+            guard let attachment = value as? NSTextAttachment,
+                  let image = (attachment.attachmentCell as? NSTextAttachmentCell)?.image,
+                  let picture = attachment.fileWrapper?.regularFileContents?.base64EncodedString() else { return }
+            let tag = tags[picture]?.popFirst() ?? Tag()
+            if let size = size(of: tag, natural: image.size, column: column) ?? size(of: Tag(), natural: image.size, column: column) {
+                image.size = size
+            }
+        }
+    }
+
+    /// Every `<img>`, by the Base64 text of its picture and in document order. The sanitizer writes
+    /// `src` first and escapes `<`, `>` and `"` everywhere else. An email may hold 24 MB of
+    /// pictures: searching for bytes passes over them in milliseconds, `HTMLTokenizer` takes half a
+    /// second.
+    private static func tagsByPicture(_ html: String) -> [String: ArraySlice<Tag>] {
+        let bytes = Data(html.utf8)
+        var position = bytes.startIndex
+        func skip(past mark: String) -> Range<Data.Index>? {
+            guard let found = bytes.range(of: Data(mark.utf8), in: position..<bytes.endIndex) else { return nil }
+            position = found.upperBound
+            return found
+        }
+        var tags: [String: ArraySlice<Tag>] = [:]
+        while skip(past: "<img src=\"data:") != nil, let picture = skip(past: ";base64,"),
+              let quote = skip(past: "\""), let end = skip(past: ">") {
+            var rest = HTMLTokenizer("<img" + String(decoding: bytes[quote.upperBound..<end.upperBound], as: UTF8.self))
+            guard case .startTag(_, let attributes, _)? = rest.next() else { continue }
+            func value(_ name: String) -> String? { attributes.first { $0.name == name }?.value }
+            tags[String(decoding: bytes[picture.upperBound..<quote.lowerBound], as: UTF8.self), default: []]
+                .append(Tag(width: value("width"), height: value("height")))
+        }
+        return tags
+    }
+
+    /// nil for a size that must not be drawn. A percentage is of a width that is not known here (a
+    /// table cell's, perhaps), so it can make a picture smaller, never larger.
+    private static func size(of tag: Tag, natural: NSSize, column: CGFloat) -> NSSize? {
+        func number(_ value: some StringProtocol) -> CGFloat? { Double(value).flatMap { $0 > 0 ? CGFloat($0) : nil } }
+        var size = natural
+        switch (tag.width.flatMap { number($0) }, tag.height.flatMap { number($0) }) {
+        case (let width?, let height?): size = NSSize(width: width, height: height)
+        case (let width?, nil): size = NSSize(width: width, height: natural.height * width / natural.width)
+        case (nil, let height?): size = NSSize(width: natural.width * height / natural.height, height: height)
+        case (nil, nil): break
+        }
+        let share = tag.width.flatMap { $0.hasSuffix("%") ? number($0.dropLast()) : nil } ?? 100
+        return DocumentImage.displaySize(size, maxWidth: column * share / 100)
     }
 }
 

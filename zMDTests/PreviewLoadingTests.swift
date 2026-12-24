@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import zMD
 
@@ -158,8 +159,8 @@ nonisolated final class PreviewLoadingTests: XCTestCase {
 
     @MainActor
     func testARefusedDiagramShowsItsSource() {
-        replaceSources { $0.mermaid = ImageQueue(maxRunning: 1, countLimit: 10, byteLimit: 1_000) { code, done in
-            done(code.contains("good") ? LoadedImage(image: fakeBitmap(1_400, 200), bytes: 10) : nil)
+        replaceSources { $0.mermaid = ImageQueue(maxRunning: 1, countLimit: 10, byteLimit: 1_000) { diagram, done in
+            done(diagram.code.contains("good") ? LoadedImage(image: fakeBitmap(1_400, 200), bytes: 10) : nil)
             return nil
         } }
         let host = preview("```mermaid\ngraph good\n```\n\n```mermaid\ngraph bad\n```")
@@ -167,6 +168,40 @@ nonisolated final class PreviewLoadingTests: XCTestCase {
         XCTAssertEqual(host.storage.attachments.first?.image?.size, NSSize(width: 700, height: 100), "scaled to the column")
         XCTAssertTrue(host.storage.string.contains("graph bad"), host.storage.string)
         XCTAssertFalse(host.storage.string.contains("graph good"), host.storage.string)
+    }
+
+    /// Diagrams are pictures, so a change between light and dark needs new ones.
+    @MainActor
+    func testDiagramsFollowTheAppearance() {
+        let asked = Box<[Bool]>([])
+        replaceSources { $0.mermaid = ImageQueue(maxRunning: 1, countLimit: 10, byteLimit: 1_000) { diagram, done in
+            asked.value.append(diagram.isDark)
+            done(LoadedImage(image: fakeBitmap(20, 10), bytes: 1))
+            return nil
+        } }
+        let appearance = NSApp.appearance
+        defer { NSApp.appearance = appearance }
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        let host = preview("```mermaid\ngraph\n```")
+        XCTAssertEqual(asked.value, [true])
+        NSApp.appearance = NSAppearance(named: .aqua)
+        host.show("```mermaid\ngraph\n```")
+        host.settle(0.3)
+        XCTAssertEqual(asked.value, [true, false])
+    }
+
+    /// Diagrams, formulas, code and raw HTML take their colours from the app's appearance, so the
+    /// setting has to change that, and not only the window's.
+    @MainActor
+    func testTheAppearanceSettingAppliesToTheWholeApp() {
+        let settings = SettingsManager.shared, original = settings.colorScheme
+        defer { settings.colorScheme = original }
+        for (scheme, name) in [(ColorScheme.light, NSAppearance.Name.aqua), (.dark, .darkAqua)] {
+            settings.colorScheme = scheme
+            XCTAssertEqual(NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), name)
+        }
+        settings.colorScheme = nil
+        XCTAssertNil(NSApp.appearance, "back to the system's")
     }
 
     /// Two hundred expressions wait for a renderer that is busy. Once the document is closed or
@@ -204,6 +239,34 @@ nonisolated final class PreviewLoadingTests: XCTestCase {
         waitOnMain(20) { !html.value.isEmpty && queue.wanted == 0 }
         XCTAssertEqual(queue.wanted, 0)
         XCTAssertTrue(html.value.contains("a_{299}"), "exported as LaTeX")
+    }
+
+    /// Formulas are see-through in the preview. An exported document may be read on a dark
+    /// background, where their dark glyphs need the white they are drawn for.
+    @MainActor
+    func testExportedFormulasStandOnWhite() throws {
+        // A black square in the middle of nothing.
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 20, bitsPerSample: 8, samplesPerPixel: 4,
+                                                 hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for x in 15..<25 { for y in 5..<15 { rep.setColor(NSColor(deviceRed: 0, green: 0, blue: 0, alpha: 1), atX: x, y: y) } }
+        let formula = NSImage(size: rep.size)
+        formula.addRepresentation(rep)
+        replaceSources { $0.math = ImageQueue(maxRunning: 1, countLimit: 10, byteLimit: 1_000) { _, done in
+            done(LoadedImage(image: formula, bytes: 1))
+            return nil
+        } }
+        let html = Box(""), exports = ExportManager.shared
+        DispatchQueue.global().async {
+            html.value = exports.exportHTML("$$\nx\n$$", includeStyles: false, forAttributedString: true, baseURL: nil)
+        }
+        waitOnMain(20) { !html.value.isEmpty }
+        let source = try XCTUnwrap(html.value.components(separatedBy: "src=\"").dropFirst().first?.components(separatedBy: "\"").first)
+        let picture = try XCTUnwrap(ImageLimits.dataURIContent(source).flatMap(NSBitmapImageRep.init))
+        let corner = try XCTUnwrap(picture.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB))
+        XCTAssertEqual(corner.alphaComponent, 1, accuracy: 0.01)
+        XCTAssertEqual(corner.redComponent, 1, accuracy: 0.02)
+        let middle = try XCTUnwrap(picture.colorAt(x: picture.pixelsWide / 2, y: picture.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        XCTAssertLessThan(middle.redComponent, 0.1, "and the formula is still there")
     }
 
     // MARK: - What a finished download rebuilds
@@ -308,6 +371,56 @@ nonisolated final class PreviewLoadingTests: XCTestCase {
     }
 
     // MARK: - Local images in raw HTML
+
+    /// The size each picture is laid out at. The column of these previews is 700 points wide.
+    @MainActor
+    private func pictureSizes(_ host: PreviewHost) -> [NSSize] {
+        host.storage.attachments.map { $0.attachmentCell?.cellSize() ?? $0.image?.size ?? .zero }
+    }
+
+    @MainActor
+    func testRawHTMLPicturesHaveTheSizeTheirTagAsksFor() throws {
+        let folder = try makeTemporaryFolder(), document = folder.appendingPathComponent("doc.md")
+        try ImageFixture.png.file((600, 300)).write(to: folder.appendingPathComponent("a.png"))
+        try ImageFixture.png.file((1400, 700)).write(to: folder.appendingPathComponent("wide.png"))
+        try ImageFixture.png.file((1, 4000)).write(to: folder.appendingPathComponent("thin.png"))
+        let cases: [(attributes: String, size: NSSize)] = [
+            ("src=\"a.png\"", NSSize(width: 600, height: 300)),
+            ("src=\"a.png\" width=\"200\"", NSSize(width: 200, height: 100)),
+            ("width=\"200px\" src=\"a.png\" alt=\"a > b\"", NSSize(width: 200, height: 100)),
+            ("src=\"a.png\" height=\"50\"", NSSize(width: 100, height: 50)),
+            ("src=\"a.png\" width=\"200\" height=\"10\"", NSSize(width: 200, height: 10)),
+            ("src=\"a.png\" width=\"1400\" height=\"100\"", NSSize(width: 700, height: 50)),
+            ("src=\"a.png\" width=\"50%\"", NSSize(width: 350, height: 175)),
+            ("src=\"a.png\" width=\"100%\"", NSSize(width: 600, height: 300)),   // of a table cell, perhaps: not enlarged
+            ("src=\"a.png\" width=\"3000\"", NSSize(width: 700, height: 350)),
+            ("src=\"wide.png\"", NSSize(width: 700, height: 350)),
+            ("src=\"thin.png\" width=\"600\"", NSSize(width: 1, height: 4000)),   // millions of points high
+            ("src=\"a.png\" width=\"0\" height=\"0\"", NSSize(width: 600, height: 300)),
+        ]
+        for (attributes, size) in cases {
+            let host = preview("<p><img \(attributes)></p>", baseURL: document)
+            XCTAssertEqual(pictureSizes(host), [size], attributes)
+        }
+        // Each keeps its own size, also after one that is left out.
+        let host = preview("<div><img src=\"a.png\" width=\"100\"><img src=\"https://example.com/x.png\" width=\"7\"> <img src=\"a.png\" width=\"300\"></div>", baseURL: document)
+        XCTAssertEqual(pictureSizes(host), [NSSize(width: 100, height: 50), NSSize(width: 300, height: 150)])
+    }
+
+    /// An email's body reaches the preview as finished HTML, often with pictures in it that are
+    /// hidden, or that only take up space.
+    @MainActor
+    func testPicturesInAnEmailHaveTheSizeTheirTagAsksFor() {
+        func source(_ width: Int, _ height: Int) -> String { "src=\"data:image/png;base64,\(ImageFixture.png.file((width, height)).base64EncodedString())\"" }
+        let body = EmailHTMLSanitizer.sanitize("""
+            <div style="display:none">for phones <img \(source(400, 200)) width="40"></div>
+            <table><tr><td><img width="150" \(source(600, 300))></td><td><img \(source(600, 300)) height="30"></td></tr></table>
+            <img \(source(1, 1)) width="600" height="1">
+            """, inlineParts: [:]).html
+        let host = PreviewHost(MarkdownParser.htmlToEndMarker + "\n" + body, allowsRemoteContent: false)
+        addTeardownBlock { @MainActor in host.close() }
+        XCTAssertEqual(pictureSizes(host), [NSSize(width: 150, height: 75), NSSize(width: 60, height: 30), NSSize(width: 600, height: 1)])
+    }
 
     @MainActor
     func testRawHTMLImagesShareOneBudgetPerDocument() throws {

@@ -64,6 +64,18 @@ nonisolated final class ComponentSecurityTests: XCTestCase {
         XCTAssertNil(RenderBounds.snapshotRect(x: .nan, y: 0, width: 10, height: 10))
     }
 
+    /// Two pixels per point, or fewer for a picture that would be too large.
+    func testDiagramScaleIsBounded() throws {
+        XCTAssertEqual(RenderBounds.diagramScale(width: 768, height: 565), 2)
+        XCTAssertEqual(try XCTUnwrap(RenderBounds.diagramScale(width: 100, height: 10_000)), 0.8192, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(RenderBounds.diagramScale(width: 8000, height: 8000)), 0.512, accuracy: 0.0001, "its area")
+        // An unreadable miniature is refused, and so is what has no size.
+        XCTAssertNil(RenderBounds.diagramScale(width: 100, height: 100_000))
+        for (width, height) in [(0, 10), (10, 0), (-5, 10), (.nan, 10), (10, .infinity)] as [(Double, Double)] {
+            XCTAssertNil(RenderBounds.diagramScale(width: width, height: height), "\(width) x \(height)")
+        }
+    }
+
     private func bitmapImage(pixelsWide: Int, pixelsHigh: Int, pointSize: NSSize) -> NSImage {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh,
                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
