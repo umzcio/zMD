@@ -744,7 +744,7 @@ A1111111 /* zMD.app */,
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.10.7;
+				MARKETING_VERSION = 2.10.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zmd.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -780,7 +780,7 @@ A1111111 /* zMD.app */,
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.10.7;
+				MARKETING_VERSION = 2.10.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zmd.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -856,7 +856,7 @@ A1111111 /* zMD.app */,
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.10.7;
+				MARKETING_VERSION = 2.10.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zmd.app.QuickLook;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -887,7 +887,7 @@ A1111111 /* zMD.app */,
 					"@executable_path/../../../../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 2.10.7;
+				MARKETING_VERSION = 2.10.8;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zmd.app.QuickLook;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
