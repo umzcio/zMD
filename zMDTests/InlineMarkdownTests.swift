@@ -1522,7 +1522,7 @@ nonisolated final class SecurityFindingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let doc = folder.appendingPathComponent("doc.md")
         let image = folder.appendingPathComponent("my pics/a.png")
-        try Data([0x89, 0x50]).write(to: image)
+        try ImageFixture.png.file(ImageFixture.small).write(to: image)
 
         XCTAssertEqual(MarkdownParser.resolveLocalImage("my pics/a.png", documentURL: doc), image.standardizedFileURL)
         XCTAssertEqual(MarkdownParser.resolveLocalImage("my%20pics/a.png", documentURL: doc), image.standardizedFileURL)
@@ -1531,13 +1531,13 @@ nonisolated final class SecurityFindingTests: XCTestCase {
         XCTAssertNil(MarkdownParser.resolveLocalImage("my pics", documentURL: doc), "directories are not images")
         XCTAssertNil(MarkdownParser.resolveLocalImage("/dev/zero", documentURL: doc), "devices are not images")
 
-        let markdown = "![f](\(image.absoluteString)) ![](my%20pics/a.png) ![](/dev/zero) ![](data:image/png;base64,AA) ![r](https://example.com/r.png)"
+        let markdown = "![f](\(image.absoluteString)) ![](my%20pics/a.png) ![](/dev/zero) ![](\(ImageFixture.pixels)) ![r](https://example.com/r.png)"
         let out = ExportManager.shared.exportHTML(markdown, includeStyles: false, forAttributedString: true, baseURL: doc, mathImages: [:])
         XCTAssertFalse(out.contains("alt=\"f\""), "file:// image removed: \(out)")
         XCTAssertFalse(out.contains("/dev/zero"), out)
         XCTAssertFalse(out.contains("example.com"), "remote images are not fetched by the importer: \(out)")
         XCTAssertTrue(out.contains("src=\"\(image.standardizedFileURL.absoluteString)\""), out)
-        XCTAssertTrue(out.contains("data:image/png;base64,AA"), out)
+        XCTAssertTrue(out.contains(ImageFixture.pixels), out)
         XCTAssertFalse(out.contains("<script"), out)
     }
 }
@@ -1680,7 +1680,7 @@ nonisolated final class SecurityFindingRound3Tests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let doc = folder.appendingPathComponent("doc.md")
         let image = folder.appendingPathComponent("a.png")
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: image)
+        try ImageFixture.png.file(ImageFixture.small).write(to: image)
 
         let html = """
         <div align="center"><img src="a.png" width="10"><img src="a.png"><img src="\(image.absoluteString)">\

@@ -9,6 +9,13 @@ import AppKit
 class AlertManager {
     static let shared = AlertManager()
 
+    /// Every dialog goes through these two, so tests can answer one instead of putting it on screen.
+    var runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+    /// Hands over the file the user chose, or nil when they cancelled.
+    var runSavePanel: (NSSavePanel, @escaping (URL?) -> Void) -> Void = { panel, completion in
+        panel.begin { completion($0 == .OK ? panel.url : nil) }
+    }
+
     private init() {}
 
     // MARK: - Show Alerts
@@ -47,7 +54,7 @@ class AlertManager {
             alert.buttons.first?.hasDestructiveAction = true
         }
 
-        let response = alert.runModal()
+        let response = runModal(alert)
         return response == .alertFirstButtonReturn
     }
 
@@ -74,7 +81,7 @@ class AlertManager {
             alert.addButton(withTitle: "Ignore All")
         }
 
-        let response = alert.runModal()
+        let response = runModal(alert)
         switch response {
         case .alertFirstButtonReturn:
             return .reload
@@ -102,7 +109,7 @@ class AlertManager {
         alert.addButton(withTitle: "Cancel")
         alert.buttons[1].hasDestructiveAction = true
 
-        switch alert.runModal() {
+        switch runModal(alert) {
         case .alertFirstButtonReturn: return .save
         case .alertSecondButtonReturn: return .dontSave
         default: return .cancel
@@ -115,6 +122,31 @@ class AlertManager {
         case cancel
     }
 
+    enum RedirectedSaveAction {
+        case saveAs
+        case replace
+        case cancel
+    }
+
+    /// Asked before a save when an open document's path no longer leads to the file it was
+    /// opened from. Names the file that would be written.
+    func showRedirectedSaveDialog(fileName: String, target: String) -> RedirectedSaveAction {
+        let alert = NSAlert()
+        alert.messageText = "“\(fileName)” now leads to a different file"
+        alert.informativeText = "It was moved, or a link took its place. Saving now would write to:\n\n\(target)"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Save As…")
+        alert.addButton(withTitle: "Replace That File")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[1].hasDestructiveAction = true
+
+        switch runModal(alert) {
+        case .alertFirstButtonReturn: return .saveAs
+        case .alertSecondButtonReturn: return .replace
+        default: return .cancel
+        }
+    }
+
     // MARK: - Native Alert
 
     private func showNSAlert(title: String, message: String, style: NSAlert.Style) {
@@ -123,7 +155,7 @@ class AlertManager {
         alert.informativeText = message
         alert.alertStyle = style
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        _ = runModal(alert)
     }
 
     // MARK: - Export-specific errors

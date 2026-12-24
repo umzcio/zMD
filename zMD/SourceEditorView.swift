@@ -608,7 +608,7 @@ struct SourceEditorView: NSViewRepresentable {
             highlightPattern(SourceEditorView.linkHighlightPattern, in: storage, text: nsText, range: highlightRange, color: .systemTeal)
             highlightPattern(#"^>\s+.*$"#, in: storage, text: nsText, range: highlightRange, color: .systemGreen)
             highlightPattern(#"^[\t ]*[-*+]\s"#, in: storage, text: nsText, range: highlightRange, color: .systemPurple)
-            highlightPattern(#"^[\t ]*\d+\.\s"#, in: storage, text: nsText, range: highlightRange, color: .systemPurple)
+            highlightPattern(#"^[\t ]*\d{1,9}\.\s"#, in: storage, text: nsText, range: highlightRange, color: .systemPurple)
             highlightPattern(#"\[[ xX]\]"#, in: storage, text: nsText, range: highlightRange, color: .systemIndigo)
 
             // Paint search match backgrounds last so they layer on top of token coloring.

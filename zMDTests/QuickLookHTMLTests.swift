@@ -147,6 +147,31 @@ nonisolated final class QuickLookHTMLTests: XCTestCase {
         XCTAssertThrowsError(try QuickLookHTML.readPrefix(of: url))
     }
 
+    /// find_01Jyr83eztwZX6WyaYEeXUbH: opening a FIFO named like a document parked the preview's
+    /// thread for good.
+    func testReadPrefixRefusesWhatIsNotAFileWithoutBlocking() throws {
+        let dir = try makeTemporaryFolder()
+        let fifo = dir.appendingPathComponent("pipe.md")
+        try makeFIFO(at: fifo)
+        var items = [fifo, dir]
+        for (name, target) in [("pipe-link.eml", fifo.path), ("zero.msg", "/dev/zero"), ("folder-link.md", dir.path)] {
+            let link = dir.appendingPathComponent(name)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+            items.append(link)
+        }
+        let done = expectation(description: "every read returns"), refused = Box<[String]>([])
+        let rescue = releaseBlockedReaders(of: fifo, after: 4)
+        defer { rescue.cancel() }
+        DispatchQueue.global().async { [items] in
+            for item in items where (try? QuickLookHTML.readPrefix(of: item, maxBytes: 1000)) == nil {
+                refused.value.append(item.lastPathComponent)
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(refused.value, items.map(\.lastPathComponent))
+    }
+
     // MARK: - Display-math rewrite is linear (security finding, 2026-12)
 
     /// The pre-2026-12 implementation (whole-string replaceSubrange per carrier), kept as the

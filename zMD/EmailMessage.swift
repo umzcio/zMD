@@ -800,6 +800,10 @@ nonisolated enum EmailHTMLSanitizer {
     struct Result: Sendable {
         let html: String
         let blockedRemoteImages: Int
+        /// Base64 bytes of the images in `html`.
+        let inlinedImageBytes: Int
+        /// True when an image was left out because the budget had no room for it.
+        let isOverImageBudget: Bool
     }
 
     private static let options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators]
@@ -833,8 +837,9 @@ nonisolated enum EmailHTMLSanitizer {
     /// declared spans (up to 65534 rows × 1000 columns per cell), so a few kilobytes of spans
     /// could declare 10^8 cells and freeze the import (security finding, 2026-12).
     static let maxSpan = 50
-    /// Table cells (rows × widest row, rowspans included) one message may declare in all. Past
-    /// it a row's or cell's spans are dropped first, then the row or cell itself is unwrapped.
+    /// Table cells (rows of every row group, rowspans included, × widest row) one message may
+    /// declare in all. Past it a row's or cell's spans are dropped first, then the row or cell
+    /// itself is unwrapped.
     static let maxTableCells = 250_000
     /// Attributes whose values are numbers, with the largest value kept. A value that is not a
     /// plain number (or percentage, for width/height) within its limit is dropped.
@@ -886,19 +891,32 @@ nonisolated enum EmailHTMLSanitizer {
     }
 
     /// The grid WebKit lays out for one table: rows × columns, where a row's width includes the
-    /// columns still taken by rowspans from the rows above it.
+    /// columns still taken by rowspans from the rows above it. Each row group (`thead`, `tbody`,
+    /// `tfoot`, or the one implied around rows written straight into the table) is allocated on
+    /// its own, with all the rows its rowspans reach, past its last row too. The reach used to be
+    /// one maximum per table, so thousands of one-row groups cost `maxSpan` times their charge
+    /// (security finding, 2026-12).
     private struct TableShape {
         private static let window = EmailHTMLSanitizer.maxSpan + 1
-        private(set) var rows = 0
-        private var spannedRows = 0         // last row a rowspan reaches
-        private var columns = 0             // widest row so far
+        private var finishedRows = 0        // allocated by the row groups before this one
+        private var rows = 0                // in the current row group
+        private var spannedRows = 0         // last row a rowspan reaches in it
+        private var columns = 0             // widest row of the table so far
         private var declaredColumns = 0     // from <col> / <colgroup>
         private var rowWidth = 0
         private var carried = 0             // columns of this row taken by rowspans from above
         private var carriedFromNextRow = 0
         private var released = [Int](repeating: 0, count: window)   // by row index % window
 
-        var cells: Int { max(rows, spannedRows) * max(columns, 1) }
+        var cells: Int { (finishedRows + max(rows, spannedRows)) * max(columns, 1) }
+
+        /// The next row starts a new row group. Rowspans do not carry over into it.
+        mutating func startGroup() {
+            guard rows > 0 else { return }
+            finishedRows += max(rows, spannedRows)
+            (rows, spannedRows, rowWidth, carried, carriedFromNextRow) = (0, 0, 0, 0, 0)
+            released = [Int](repeating: 0, count: Self.window)
+        }
 
         mutating func startRow() {
             rows += 1
@@ -932,7 +950,7 @@ nonisolated enum EmailHTMLSanitizer {
         "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/tiff",
     ]
 
-    /// Base64 bytes of inlined `cid:` images one message may render, in total.
+    /// Base64 bytes of inlined images, `cid:` and `data:`, one message may render in total.
     static let defaultInlineImageBudget = 32 * 1024 * 1024
     /// Allowed elements open at once; deeper start tags are unwrapped.
     static let maxOpenElements = 256
@@ -980,7 +998,8 @@ nonisolated enum EmailHTMLSanitizer {
 
         let combined = (builder.styles.map { "<style>\($0)</style>" }.joined(separator: "\n") + "\n" + builder.html)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return Result(html: combined, blockedRemoteImages: builder.blocked)
+        return Result(html: combined, blockedRemoteImages: builder.blocked,
+                      inlinedImageBytes: inlineImageBudget - builder.inlineImageBudget, isOverImageBudget: builder.isOverImageBudget)
     }
 
     private struct Builder {
@@ -992,9 +1011,12 @@ nonisolated enum EmailHTMLSanitizer {
         /// How many of each element are open, so an end tag with nothing to close is rejected
         /// without searching the stack.
         private var openCounts: [String: Int] = [:]
-        /// Base64 bytes of `cid:` images still allowed in the output.
-        private var inlineImageBudget: Int
+        /// Base64 bytes of images still allowed in the output.
+        private(set) var inlineImageBudget: Int
+        private(set) var isOverImageBudget = false
         private var refusedInlineImages = Set<String>()
+        /// MIME type of each `cid:` image whose bytes were checked.
+        private var checkedInlineImages: [String: String] = [:]
         /// Shape of each open `<table>`, innermost last.
         private var tables: [TableShape] = []
         /// Index in `openElements` of each open `<table>`, innermost last.
@@ -1051,6 +1073,11 @@ nonisolated enum EmailHTMLSanitizer {
                 }
             }
             html += ">"
+            // Written straight into the table, each of these ends the row group before it, also
+            // an implied one.
+            if Self.rowGroupBoundaries.contains(name), openElements.last == "table" {
+                tables[tables.count - 1].startGroup()
+            }
             if !isVoid {
                 openElements.append(name)
                 openCounts[name, default: 0] += 1
@@ -1062,6 +1089,7 @@ nonisolated enum EmailHTMLSanitizer {
         }
 
         private static let tableSections: Set<String> = ["tbody", "thead", "tfoot"]
+        private static let rowGroupBoundaries: Set<String> = ["tbody", "thead", "tfoot", "caption", "colgroup", "col"]
         /// Elements whose children an HTML parser places by table rules, not where they appear.
         private static let tableContexts: Set<String> = ["table", "tbody", "thead", "tfoot", "tr", "colgroup"]
         private static let tableParts: Set<String> = ["tbody", "thead", "tfoot", "tr", "td", "th", "caption", "colgroup"]
@@ -1184,6 +1212,8 @@ nonisolated enum EmailHTMLSanitizer {
             if name == "table" {
                 tables.removeLast()
                 tableIndices.removeLast()
+            } else if Self.tableSections.contains(name) {
+                tables[tables.count - 1].startGroup()
             }
             html += "</\(name)>"
         }
@@ -1195,26 +1225,22 @@ nonisolated enum EmailHTMLSanitizer {
             let dataURI: String?
             if lower.hasPrefix("cid:") {
                 let cid = String(src.dropFirst(4)).lowercased()
-                if let part = inlineParts[cid], let mime = EmailHTMLSanitizer.rasterImageType(part.mimeType) {
-                    // Each reference inlines the whole part again; the budget bounds the output
-                    // whatever the reference count (one 1 MB part referenced 20,000 times was
-                    // ~27 GB of HTML; security finding, 2026-11).
-                    let encodedLength = (part.data.count + 2) / 3 * 4
-                    guard encodedLength <= inlineImageBudget else {
-                        // One placeholder per image, not per reference.
-                        if refusedInlineImages.insert(cid).inserted {
-                            html += EmailHTMLSanitizer.placeholder("inline image not shown")
-                        }
-                        return
-                    }
-                    inlineImageBudget -= encodedLength
-                    dataURI = "data:\(mime);base64,\(part.data.base64EncodedString())"
-                } else {
+                guard let part = inlineParts[cid], EmailHTMLSanitizer.rasterImageType(part.mimeType) != nil else {
                     html += EmailHTMLSanitizer.placeholder("missing inline image")
                     return
                 }
-            } else if lower.hasPrefix("data:") {
-                dataURI = EmailHTMLSanitizer.isRasterDataURI(lower) ? src : nil
+                if refusedInlineImages.contains(cid) { return }
+                let type = checkedInlineImages[cid] ?? ImageLimits.raster(in: part.data)?.inlineMIMEType
+                checkedInlineImages[cid] = type
+                dataURI = inlineImage(part.data, type: type)
+                if dataURI == nil {
+                    // One placeholder per image, not per reference.
+                    refusedInlineImages.insert(cid)
+                    html += EmailHTMLSanitizer.placeholder("inline image not shown")
+                    return
+                }
+            } else if lower.hasPrefix("data:"), let content = ImageLimits.dataURIContent(src) {
+                dataURI = inlineImage(content, type: ImageLimits.raster(in: content)?.inlineMIMEType)
             } else {
                 dataURI = nil
             }
@@ -1236,6 +1262,22 @@ nonisolated enum EmailHTMLSanitizer {
             }
             html += ">"
         }
+
+        /// `data` as a `data:` URI, or nil when `ImageLimits` refused it (`type` is nil) or the
+        /// message has shown enough. The type comes from the bytes, never from the message
+        /// (security finding, 2026-12). Each reference inlines the whole image again, so each is
+        /// charged: one 1 MB part referenced 20,000 times was ~27 GB of HTML (security finding,
+        /// 2026-11).
+        private mutating func inlineImage(_ data: Data, type: String?) -> String? {
+            guard let type else { return nil }
+            let encodedLength = (data.count + 2) / 3 * 4
+            guard encodedLength <= inlineImageBudget else {
+                isOverImageBudget = true
+                return nil
+            }
+            inlineImageBudget -= encodedLength
+            return "data:\(type);base64,\(data.base64EncodedString())"
+        }
     }
 
     /// `type/subtype` if it is a raster image type that may be inlined, else nil. The MIME type
@@ -1244,12 +1286,6 @@ nonisolated enum EmailHTMLSanitizer {
     static func rasterImageType(_ mimeType: String) -> String? {
         let normalized = mimeType.trimmingCharacters(in: .whitespaces).lowercased()
         return rasterImageTypes.contains(normalized) ? normalized : nil
-    }
-
-    private static func isRasterDataURI(_ lower: String) -> Bool {
-        let afterScheme = lower.dropFirst("data:".count)
-        guard let end = afterScheme.firstIndex(where: { $0 == ";" || $0 == "," }) else { return false }
-        return rasterImageTypes.contains(String(afterScheme[..<end]))
     }
 
     /// http, https and mailto links only, judged per Unicode scalar like a browser's URL parser.

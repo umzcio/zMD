@@ -44,7 +44,7 @@ class PrintManager {
         printOperation.run()
     }
 
-    private func buildPrintableAttributedString(from content: String) -> NSAttributedString {
+    func buildPrintableAttributedString(from content: String) -> NSAttributedString {
         // Route through MarkdownParser.shared so Print, PDF, HTML, DOCX, RTF, and the live
         // preview all consume the same element tree. Previously this re-implemented markdown
         // parsing line-by-line and diverged from the unified parser — headings capped at H4,
@@ -75,14 +75,7 @@ class PrintManager {
                 for item in items {
                     var explicitNumber: Int? = nil
                     if item.isOrdered {
-                        let counter: Int
-                        if let existing = orderedCounters[item.level] {
-                            counter = existing + 1
-                        } else if let start = item.startNumber {
-                            counter = start
-                        } else {
-                            counter = 1
-                        }
+                        let counter = MarkdownParser.listNumber(after: orderedCounters[item.level], start: item.startNumber)
                         orderedCounters[item.level] = counter
                         explicitNumber = counter
                     }

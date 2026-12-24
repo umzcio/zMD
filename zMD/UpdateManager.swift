@@ -17,9 +17,6 @@ enum UpdateStage: Equatable {
 class UpdateManager: ObservableObject {
     static let shared = UpdateManager()
 
-    private let repoOwner = "umzcio"
-    private let repoName = "zMD"
-
     @Published var isChecking = false
     @Published var showingUpdateAlert = false
     @Published var latestVersion: String = ""
@@ -29,16 +26,27 @@ class UpdateManager: ObservableObject {
 
     private let lastCheckKey = DefaultsKeys.lastUpdateCheckDate
     private let checkIntervalHours: Double = Timing.updateCheckIntervalHours
+    private let defaults: UserDefaults
+    private let fetcher: BoundedFetcher
+    private let releaseURL: URL
+
+    /// The arguments exist for the tests, which use their own preferences and an in-process server.
+    init(defaults: UserDefaults = .standard,
+         fetcher: BoundedFetcher = BoundedFetcher(maxBytes: ReleaseInfo.maxResponseBytes, timeout: 30),
+         releaseURL: URL = URL(string: "https://api.github.com/repos/umzcio/zMD/releases/latest")!) {
+        self.defaults = defaults
+        self.fetcher = fetcher
+        self.releaseURL = releaseURL
+    }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
-    /// Auto-check on launch (silent, once per 24h). The timestamp is now stamped only after the
-    /// request actually succeeds — previously it was stamped eagerly, so a network failure on
-    /// launch silently suppressed the next 24h of checks.
+    /// Auto-check on launch (silent, once per 24h). The time is recorded once the server has
+    /// answered; a network failure leaves it alone, so the next launch tries again.
     func checkOnLaunchIfNeeded() {
-        let lastCheck = UserDefaults.standard.double(forKey: lastCheckKey)
+        let lastCheck = defaults.double(forKey: lastCheckKey)
         let now = Date().timeIntervalSince1970
         let hoursSinceLastCheck = (now - lastCheck) / 3600
 
@@ -51,69 +59,60 @@ class UpdateManager: ObservableObject {
         guard !isChecking else { return }
         isChecking = true
 
-        let urlString = "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest"
-        guard let url = URL(string: urlString) else {
-            isChecking = false
-            return
-        }
-
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: releaseURL)
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.isChecking = false
-
-                if let error = error {
-                    if !silent {
-                        AlertManager.shared.showError( "Update Check Failed", message: error.localizedDescription)
-                    }
-                    return
-                }
-
-                guard let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tagName = json["tag_name"] as? String else {
-                    if !silent {
-                        AlertManager.shared.showError( "Update Check Failed", message: "Could not parse release information.")
-                    }
-                    return
-                }
-
-                let remoteVersion = tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
-                let rawBody = json["body"] as? String ?? ""
-                let body = self.stripMarkdown(rawBody)
-
-                // Find DMG asset
-                var dmgURL: URL?
-                if let assets = json["assets"] as? [[String: Any]] {
-                    for asset in assets {
-                        if let name = asset["name"] as? String,
-                           name.hasSuffix(".dmg"),
-                           let urlStr = asset["browser_download_url"] as? String,
-                           let url = URL(string: urlStr) {
-                            dmgURL = url
-                            break
-                        }
-                    }
-                }
-
-                // Only record a successful check — failures (handled above in the error/parse
-                // guards) leave the timestamp untouched so the next launch will retry.
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: self.lastCheckKey)
-
-                if self.isNewerVersion(remote: remoteVersion, current: self.currentVersion) {
-                    self.latestVersion = remoteVersion
-                    self.releaseNotes = body
-                    self.downloadURL = dmgURL
-                    self.showingUpdateAlert = true
-                } else if !silent {
-                    AlertManager.shared.showInfo( "You're Up to Date", message: "zMD \(self.currentVersion) is the latest version.")
-                }
+        nonisolated(unsafe) let defaults = self.defaults   // documented as thread-safe
+        fetcher.fetch(request) { [weak self, lastCheckKey] result in
+            // On a background queue, so reading the response never holds up the UI. An answer
+            // counts as the day's check before any work is done on it: one that is slow or
+            // impossible to read costs one launch, not every launch.
+            let recordCheck = { defaults.set(Date().timeIntervalSince1970, forKey: lastCheckKey) }
+            let outcome: CheckOutcome
+            switch result {
+            case .success(let response) where response.status == 200:
+                recordCheck()
+                outcome = ReleaseInfo(response: response.data).map(CheckOutcome.release) ?? .unreadable
+            case .failure(BoundedFetcher.Failure.tooLarge):
+                recordCheck()
+                outcome = .unreadable
+            case .success:
+                outcome = .unreadable
+            case .failure(let error):
+                outcome = .failed(error.localizedDescription)
             }
-        }.resume()
+            DispatchQueue.main.async { self?.finishCheck(outcome, silent: silent) }
+        }
+    }
+
+    nonisolated private enum CheckOutcome: Sendable {
+        case release(ReleaseInfo)
+        case unreadable
+        case failed(String)
+    }
+
+    private func finishCheck(_ outcome: CheckOutcome, silent: Bool) {
+        isChecking = false
+        switch outcome {
+        case .release(let release):
+            if isNewerVersion(remote: release.version, current: currentVersion) {
+                latestVersion = release.version
+                releaseNotes = release.notes
+                downloadURL = release.downloadURL
+                showingUpdateAlert = true
+            } else if !silent {
+                AlertManager.shared.showInfo("You're Up to Date", message: "zMD \(currentVersion) is the latest version.")
+            }
+        case .unreadable:
+            if !silent {
+                AlertManager.shared.showError("Update Check Failed", message: "Could not parse release information.")
+            }
+        case .failed(let message):
+            if !silent {
+                AlertManager.shared.showError("Update Check Failed", message: message)
+            }
+        }
     }
 
     func downloadAndInstall() {
@@ -150,7 +149,7 @@ class UpdateManager: ObservableObject {
 
         // Use a default-queue session so the completion fires off main; we hop to main only
         // for the small amount of UI state-flipping. The big work (mount/copy/detach) runs on
-        // a background queue inside installFromDMG to keep the main thread responsive — the
+        // a background queue inside `install` to keep the main thread responsive — the
         // previous code blocked main for several seconds, freezing the UI and risking watchdog kills.
         let session = URLSession(configuration: .default)
         let task = session.downloadTask(with: url) { [weak self] tempURL, response, error in
@@ -176,11 +175,11 @@ class UpdateManager: ObservableObject {
                 return
             }
 
-            // Copy off URLSession's temp area before that gets cleaned up.
-            let stableDMGPath = FileManager.default.temporaryDirectory.appendingPathComponent("zMD-update.dmg")
-            try? FileManager.default.removeItem(at: stableDMGPath)
+            // Copy off URLSession's temp area before that gets cleaned up. A new name each time:
+            // the installer finds what it attached by the path of the image.
+            let image = FileManager.default.temporaryDirectory.appendingPathComponent("zMD-update-\(UUID().uuidString).dmg")
             do {
-                try FileManager.default.copyItem(at: tempURL, to: stableDMGPath)
+                try FileManager.default.copyItem(at: tempURL, to: image)
             } catch {
                 DispatchQueue.main.async {
                     self.stage = .failed("Could not prepare DMG: \(error.localizedDescription)")
@@ -191,137 +190,32 @@ class UpdateManager: ObservableObject {
             // Transition to installing; hdiutil + /Applications copy on background queue.
             DispatchQueue.main.async { self.stage = .installing }
             DispatchQueue.global(qos: .userInitiated).async {
-                self.installFromDMG(at: stableDMGPath, advertisedVersion: advertisedVersion, currentVersion: currentVersion)
+                self.install(image, with: UpdateInstaller { app in
+                    let signature = Self.verifySignature(at: app)
+                    guard signature == .ok else { return signature }
+                    return Self.verifyBundleIdentity(at: app, advertisedVersion: advertisedVersion, currentVersion: currentVersion)
+                })
             }
         }
         task.resume()
     }
 
-    /// Install the new app bundle. MUST be called off main — runs hdiutil subprocesses,
-    /// codesign verification, and an /Applications copy that together can take several seconds.
-    /// Hops to main only for the relaunch prompt at the end.
-    private nonisolated func installFromDMG(at stableDMGPath: URL, advertisedVersion: String, currentVersion: String) {
-        let fileManager = FileManager.default
-
-        func reportError(_ message: String, detachVolume: String? = nil) {
-            if let v = detachVolume {
-                let detach = Process()
-                detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-                detach.arguments = ["detach", v, "-quiet"]
-                try? detach.run()
-                detach.waitUntilExit()
-            }
-            try? fileManager.removeItem(at: stableDMGPath)
-            DispatchQueue.main.async {
-                self.stage = .failed(message)
-            }
-        }
-
-        // Mount the DMG
-        let mountProcess = Process()
-        mountProcess.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        mountProcess.arguments = ["attach", stableDMGPath.path, "-nobrowse", "-plist"]
-        let pipe = Pipe()
-        mountProcess.standardOutput = pipe
-        mountProcess.standardError = FileHandle.nullDevice
-
+    /// Installs the downloaded image and deletes it. MUST be called off main: attaching, checking
+    /// and copying together can take several seconds. The installer bounds every step, so the sheet
+    /// always gets from its spinner to a stage with a button that works.
+    nonisolated func install(_ image: URL, with installer: UpdateInstaller) {
+        let failure: String?
         do {
-            try mountProcess.run()
-            mountProcess.waitUntilExit()
+            try installer.install(from: image)
+            failure = nil
         } catch {
-            reportError("Could not mount DMG: \(error.localizedDescription)")
-            return
+            failure = error.localizedDescription
         }
-
-        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let plist = try? PropertyListSerialization.propertyList(from: outputData, format: nil) as? [String: Any],
-              let entities = plist["system-entities"] as? [[String: Any]] else {
-            reportError("Could not read DMG mount info.")
-            return
-        }
-
-        var mountPoint: String?
-        for entity in entities {
-            if let mp = entity["mount-point"] as? String {
-                mountPoint = mp
-                break
-            }
-        }
-        guard let volumePath = mountPoint else {
-            reportError("Could not find DMG mount point.")
-            return
-        }
-
-        let volumeURL = URL(fileURLWithPath: volumePath)
-        guard let contents = try? fileManager.contentsOfDirectory(at: volumeURL, includingPropertiesForKeys: nil),
-              let appURL = contents.first(where: { $0.pathExtension == "app" }) else {
-            reportError("No app found in DMG.", detachVolume: volumePath)
-            return
-        }
-        // The checks below follow symlinks but the copy does not, so a symlinked `.app` used to
-        // be verified as its target and installed as a dangling link (security finding, 2026-11).
-        guard Self.isRealDirectory(appURL) else {
-            reportError("The app in the DMG is not a real bundle. Aborting auto-install.", detachVolume: volumePath)
-            return
-        }
-
-        // Verify the downloaded bundle before touching /Applications: Developer ID + notarized +
-        // zMD's team and identifier, then the bundle's own identity and version.
-        if case .invalid(let reason) = Self.verifySignature(at: appURL) {
-            reportError("Downloaded app failed signature check: \(reason). Aborting auto-install.", detachVolume: volumePath)
-            return
-        }
-        if case .invalid(let reason) = Self.verifyBundleIdentity(at: appURL, advertisedVersion: advertisedVersion, currentVersion: currentVersion) {
-            reportError("Downloaded app was rejected: \(reason). Aborting auto-install.", detachVolume: volumePath)
-            return
-        }
-
-        let destURL = URL(fileURLWithPath: "/Applications/zMD.app")
-        // Stage the copy beside the destination first, then swap. Deleting the installed app
-        // BEFORE copying meant a failed copy (disk full, I/O error on the mounted DMG) left the
-        // user with no app on disk at all — the error dialog was cold comfort after the bundle
-        // was already gone.
-        let stagingURL = URL(fileURLWithPath: "/Applications/.zMD.app.update")
-
-        do {
-            if fileManager.fileExists(atPath: stagingURL.path) {
-                try? fileManager.removeItem(at: stagingURL)
-            }
-            try fileManager.copyItem(at: appURL, to: stagingURL)
-            // Verify what will actually be installed — the staged copy — before the installed
-            // bundle is removed.
-            guard Self.isRealDirectory(stagingURL),
-                  Self.verifySignature(at: stagingURL) == .ok,
-                  Self.verifyBundleIdentity(at: stagingURL, advertisedVersion: advertisedVersion, currentVersion: currentVersion) == .ok else {
-                try? fileManager.removeItem(at: stagingURL)
-                reportError("The staged update failed verification. Aborting auto-install.", detachVolume: volumePath)
-                return
-            }
-            // Copy verified — only now is it safe to displace the installed bundle.
-            if fileManager.fileExists(atPath: destURL.path) {
-                try fileManager.removeItem(at: destURL)
-            }
-            try fileManager.moveItem(at: stagingURL, to: destURL)
-        } catch {
-            try? fileManager.removeItem(at: stagingURL)
-            reportError("Could not install app: \(error.localizedDescription)", detachVolume: volumePath)
-            return
-        }
-
-        // Detach + cleanup
-        let detach = Process()
-        detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        detach.arguments = ["detach", volumePath, "-quiet"]
-        try? detach.run()
-        detach.waitUntilExit()
-        try? fileManager.removeItem(at: stableDMGPath)
-
+        try? FileManager.default.removeItem(at: image)
         // Transition to ready stage — the wizard sheet renders the "Relaunch" button
         // automatically and the user clicks it to invoke `relaunchAfterUpdate()`. Replaces a
         // separate AlertManager confirmation that appeared on top of the wizard sheet.
-        DispatchQueue.main.async {
-            self.stage = .ready
-        }
+        DispatchQueue.main.async { self.stage = failure.map(UpdateStage.failed) ?? .ready }
     }
 
     /// Public entry point invoked by the wizard sheet's "Relaunch" button.
@@ -496,20 +390,5 @@ class UpdateManager: ObservableObject {
             if r < c { return false }
         }
         return false
-    }
-
-    private func stripMarkdown(_ text: String) -> String {
-        var result = text
-        // Remove headings
-        result = result.replacingOccurrences(of: "(?m)^#{1,6}\\s*", with: "", options: .regularExpression)
-        // Collapse links [text](url) → text so release notes don't show raw URLs.
-        result = result.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]+\\)", with: "$1", options: .regularExpression)
-        // Remove bold/italic markers
-        result = result.replacingOccurrences(of: "\\*{1,3}(.+?)\\*{1,3}", with: "$1", options: .regularExpression)
-        // Remove bullet markers
-        result = result.replacingOccurrences(of: "(?m)^\\s*[-*]\\s+", with: "- ", options: .regularExpression)
-        // Collapse multiple blank lines
-        result = result.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
-        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

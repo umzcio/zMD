@@ -7,14 +7,14 @@ struct FuzzyMatchResult {
 
 /// Fuzzy string matching algorithm with scoring
 func fuzzyMatch(query: String, target: String) -> FuzzyMatchResult? {
-    let queryLower = query.lowercased()
-    let targetLower = target.lowercased()
+    guard !query.isEmpty else { return FuzzyMatchResult(score: 0, matchedIndices: []) }
 
-    guard !queryLower.isEmpty else { return FuzzyMatchResult(score: 0, matchedIndices: []) }
-
-    let queryChars = Array(queryLower)
-    let targetChars = Array(targetLower)
+    // Lowercase one Character at a time. Lowercasing a whole string can change how many
+    // Characters it has, so positions found in it are not positions in the original: they
+    // ran past its end and trapped (security finding, 2026-12).
+    let queryChars = query.map { $0.lowercased() }
     let originalChars = Array(target)
+    let targetChars = originalChars.map { $0.lowercased() }
 
     var matchedIndices: [Int] = []
     var queryIndex = 0

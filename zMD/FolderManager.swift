@@ -357,31 +357,14 @@ nonisolated enum FolderSearch {
         return (prefix + body, prefix.count + (matchOffset - windowStart))
     }
 
-    /// True when `url` (following symlinks) is a regular file. `stat` never blocks, whatever
-    /// the path names.
-    static func isRegularFile(_ url: URL) -> Bool {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { return false }
-        return (info.st_mode & S_IFMT) == S_IFREG
-    }
+    /// True when `url` (following symlinks) is a regular file. Never blocks.
+    static func isRegularFile(_ url: URL) -> Bool { RegularFile.exists(at: url) }
 
-    /// The file's text, or nil when it is not a regular file. The open is non-blocking and the
-    /// type is checked on the opened descriptor: a plain blocking open of a FIFO with no writer
-    /// never returned, which parked the search worker for good (security finding, 2026-12).
+    /// The file's text, or nil when it is not a regular file. Never blocks: opening a FIFO with
+    /// no writer used to park the search worker for good (security finding, 2026-12).
     static func readText(_ url: URL) -> String? {
-        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            close(fd)
-            return nil
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-        // One byte past the cap tells us the file continues (so a cut UTF-8 tail is expected).
-        guard let raw = try? handle.read(upToCount: maxFileBytes + 1), !raw.isEmpty else { return nil }
-        let truncated = raw.count > maxFileBytes
-        return decode(truncated ? raw.prefix(maxFileBytes) : raw, truncated: truncated)
+        guard let (raw, truncated) = try? RegularFile.readPrefix(of: url, maxBytes: maxFileBytes), !raw.isEmpty else { return nil }
+        return decode(raw, truncated: truncated)
     }
 
     /// Same ordering the app uses to open files: BOM-marked UTF-16, UTF-8, then CP1252 /

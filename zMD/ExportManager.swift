@@ -7,19 +7,27 @@ import UniformTypeIdentifiers
 private final class MathRenderResults: @unchecked Sendable {
     private let lock = NSLock()
     nonisolated(unsafe) private var images: [NSImage?]
+    nonisolated(unsafe) private var missing: Int
     nonisolated(unsafe) private var acceptsResults = true
+    /// Main thread only.
+    nonisolated(unsafe) var requests: [ImageQueue<WebRenderer.Math>.Request]
 
     nonisolated init(count: Int) {
         images = Array(repeating: nil, count: count)
+        missing = count
+        requests = []
     }
 
+    /// Returns true for the last result.
     @MainActor
-    func store(_ image: NSImage?, at index: Int) {
+    func store(_ image: NSImage?, at index: Int) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
         if acceptsResults {
             images[index] = image
         }
-        lock.unlock()
+        missing -= 1
+        return missing == 0
     }
 
     nonisolated func finish() -> [NSImage?] {
@@ -34,6 +42,8 @@ class ExportManager {
     static let shared = ExportManager()
     private let parser = MarkdownParser.shared
     private let alertManager = AlertManager.shared
+    /// How long an export waits for its math to be rendered.
+    nonisolated(unsafe) var mathWait: TimeInterval = 5
     private let docxExportQueue = DispatchQueue(label: "zMD.docxExport", qos: .userInitiated)
 
     private init() {}
@@ -42,6 +52,24 @@ class ExportManager {
         let baseName = (fileName as NSString).deletingPathExtension
         let stem = baseName.isEmpty ? fileName : baseName
         return "\(stem).\(newExtension)"
+    }
+
+    /// Asks where to export to. The folder is settled now, so nothing that takes its place while
+    /// the export is prepared can redirect it.
+    private func chooseDestination(_ fileName: String, extension newExtension: String, title: String, export: @escaping (FileDestination) -> Void) {
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [UTType(filenameExtension: newExtension)].compactMap { $0 }
+        savePanel.nameFieldStringValue = exportFileName(fileName, extension: newExtension)
+        savePanel.title = title
+
+        alertManager.runSavePanel(savePanel) { url in
+            guard let url else { return }
+            do {
+                export(try FileDestination(entry: url))
+            } catch {
+                self.alertManager.showExportError(newExtension.uppercased(), error: error)
+            }
+        }
     }
 
     /// One math expression as the parser found it: an inline `.math` token or a display block.
@@ -95,15 +123,20 @@ class ExportManager {
         return found
     }
 
-    /// For the attributed-string importer: `data:` images stay, remote images are dropped (the
-    /// importer would fetch them synchronously on the main thread), and anything else must be a
-    /// file `MarkdownParser.resolveLocalImage` accepts. Without the absolute URL,
-    /// `<img src="images/foo.png">` resolved against the process working directory (M15).
+    /// For the attributed-string importer, which decodes every image on the main thread: a
+    /// `data:` image or a file `MarkdownParser.resolveLocalImage` accepts, if `DocumentImage`
+    /// accepts its content. Remote images are dropped (the importer would fetch them
+    /// synchronously). Without the absolute URL, `<img src="images/foo.png">` resolved against
+    /// the process working directory (M15).
     nonisolated static func attributedStringImageSource(_ source: String, baseURL: URL?) -> String? {
         let lower = source.lowercased()
-        if lower.hasPrefix("data:") { return source }
+        if lower.hasPrefix("data:") {
+            return ImageLimits.dataURIContent(source).flatMap(DocumentImage.init) == nil ? nil : source
+        }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return nil }
-        return MarkdownParser.resolveLocalImage(source, documentURL: baseURL)?.absoluteString
+        guard let file = MarkdownParser.resolveLocalImage(source, documentURL: baseURL),
+              DocumentImage(contentsOf: file) != nil else { return nil }
+        return file.absoluteString
     }
 
     /// Render each expression to a PNG `<img>` tag. Forces light-theme glyphs so they stay
@@ -112,20 +145,24 @@ class ExportManager {
         guard !math.isEmpty else { return [:] }
 
         let renderResults = MathRenderResults(count: math.count)
-        let group = DispatchGroup()
-
-        for (i, hit) in math.enumerated() {
-            group.enter()
-            DispatchQueue.main.async {
-                WebRenderer.shared.renderMath(hit.latex, displayMode: hit.display, forceLightTheme: true) { image in
-                    renderResults.store(image, at: i)
-                    group.leave()
-                }
+        let isComplete = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            for (i, hit) in math.enumerated() {
+                let render = WebRenderer.Math(latex: hit.latex, displayMode: hit.display, isDark: false)
+                renderResults.requests.append(ImageSources.shared.math.request(render) { loaded in
+                    if renderResults.store(loaded?.image, at: i) { isComplete.signal() }
+                })
             }
         }
 
-        _ = group.wait(timeout: .now() + 5)
+        _ = isComplete.wait(timeout: .now() + mathWait)
         let renderedImagesSnapshot = renderResults.finish()
+        // What is not there by now is exported as LaTeX. Left in the queue, it would delay the
+        // math of every document that is opened next.
+        DispatchQueue.main.async {
+            renderResults.requests.forEach(ImageSources.shared.math.cancel)
+            renderResults.requests = []
+        }
 
         var tags: [MathKey: String] = [:]
         for (i, hit) in math.enumerated() {
@@ -159,14 +196,7 @@ class ExportManager {
 
     // MARK: - PDF Export
     func exportToPDF(content: String, fileName: String, baseURL: URL? = nil) {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.pdf]
-        savePanel.nameFieldStringValue = exportFileName(fileName, extension: "pdf")
-        savePanel.title = "Export as PDF"
-
-        savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
-
+        chooseDestination(fileName, extension: "pdf", title: "Export as PDF") { destination in
             // Build the HTML on a background queue: math rendering dispatches WebRenderer calls to
             // main and waits for them, which would deadlock on main. Then hop back to main for
             // the PDF/CGContext work.
@@ -293,7 +323,7 @@ class ExportManager {
 
                     context.closePDF()
 
-                    try pdfData.write(to: url)
+                    try destination.replace { try pdfData.write(to: $0) }
                     ToastManager.shared.show("Exported as PDF", style: .success)
                 } catch {
                     self.alertManager.showExportError("PDF", error: error)
@@ -305,19 +335,12 @@ class ExportManager {
 
     // MARK: - HTML Export
     func exportToHTML(content: String, fileName: String, includeStyles: Bool = true) {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.html]
-        savePanel.nameFieldStringValue = exportFileName(fileName, extension: "html")
-        savePanel.title = includeStyles ? "Export as HTML" : "Export as HTML (without styles)"
-
-        savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
-
+        chooseDestination(fileName, extension: "html", title: includeStyles ? "Export as HTML" : "Export as HTML (without styles)") { destination in
             DispatchQueue.global(qos: .userInitiated).async {
                 let html = self.exportHTML(content, includeStyles: includeStyles, forAttributedString: false, baseURL: nil)
 
                 do {
-                    try html.write(to: url, atomically: true, encoding: .utf8)
+                    try destination.replace { try html.write(to: $0, atomically: false, encoding: .utf8) }
                     DispatchQueue.main.async {
                         ToastManager.shared.show("Exported as HTML", style: .success)
                     }
@@ -332,14 +355,7 @@ class ExportManager {
 
     // MARK: - Word/RTF Export
     func exportToWord(content: String, fileName: String, baseURL: URL? = nil) {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.rtf]
-        savePanel.nameFieldStringValue = exportFileName(fileName, extension: "rtf")
-        savePanel.title = "Export as RTF (Word Compatible)"
-
-        savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
-
+        chooseDestination(fileName, extension: "rtf", title: "Export as RTF (Word Compatible)") { destination in
             // Pre-render math on a background queue so the semaphore wait doesn't deadlock
             // with WebRenderer dispatching back to main. Then RTF gen on main.
             DispatchQueue.global(qos: .userInitiated).async {
@@ -368,7 +384,7 @@ class ExportManager {
                             from: NSRange(location: 0, length: attributedString.length),
                             documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
                         )
-                        try rtfData.write(to: url)
+                        try destination.replace { try rtfData.write(to: $0) }
                         ToastManager.shared.show("Exported as RTF", style: .success)
                     } catch {
                         self.alertManager.showExportError("RTF", error: error)
@@ -380,17 +396,10 @@ class ExportManager {
 
     // MARK: - DOCX Export (Custom Generator)
     func exportToDOCX(content: String, fileName: String, baseURL: URL? = nil) {
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [UTType(filenameExtension: "docx")].compactMap { $0 }
-        savePanel.nameFieldStringValue = exportFileName(fileName, extension: "docx")
-        savePanel.title = "Export as Word Document (DOCX)"
-
-        savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
-
+        chooseDestination(fileName, extension: "docx", title: "Export as Word Document (DOCX)") { destination in
             self.docxExportQueue.async {
                 do {
-                    try self.createCustomDOCX(content: content, outputURL: url, fileName: fileName, baseURL: baseURL)
+                    try self.createCustomDOCX(content: content, destination: destination, fileName: fileName, baseURL: baseURL)
                     DispatchQueue.main.async {
                         ToastManager.shared.show("Exported as Word", style: .success)
                     }
@@ -418,7 +427,7 @@ class ExportManager {
     nonisolated(unsafe) private var numberedListCount = 0
     nonisolated(unsafe) private var numberedListStarts: [Int] = []
 
-    private nonisolated func createCustomDOCX(content: String, outputURL: URL, fileName: String? = nil, baseURL: URL? = nil) throws {
+    private nonisolated func createCustomDOCX(content: String, destination: FileDestination, fileName: String? = nil, baseURL: URL? = nil) throws {
         // The per-export accumulators above live on the shared singleton and are safe ONLY
         // because every caller funnels through the serial docxExportQueue. A second entry point
         // that skips the queue would interleave relationship IDs across documents (the rId
@@ -808,7 +817,7 @@ class ExportManager {
         try stylesXML.write(to: wordDir.appendingPathComponent("styles.xml"), atomically: true, encoding: .utf8)
 
         // Create ZIP archive
-        try createZipArchive(sourceURL: tempDir, destinationURL: outputURL)
+        try createZipArchive(sourceURL: tempDir, destination: destination)
     }
 
     // MARK: - DOCX Document XML Generation
@@ -1073,25 +1082,17 @@ class ExportManager {
         let resolvedURL = MarkdownParser.resolveLocalImage(path, documentURL: baseURL)
 
         guard let imageURL = resolvedURL,
-              let imageData = try? Data(contentsOf: imageURL),
-              let image = NSImage(data: imageData) else {
+              let source = DocumentImage(contentsOf: imageURL),
+              let image = source.makeImage() else {
             // Fallback: show alt text as placeholder
             return createNormalParagraph(text: "[\(alt.isEmpty ? path : alt)]")
         }
 
-        // Determine file extension
+        // The formats Word reads go in as they are; anything else is converted.
         let ext = imageURL.pathExtension.lowercased()
-        let safeExt = ["png", "jpg", "jpeg", "gif", "tiff", "tif", "bmp"].contains(ext) ? ext : "png"
-
-        // Use image data directly (or re-encode if extension was unknown)
-        let finalData: Data
-        if safeExt == ext {
-            finalData = imageData
-        } else if let tiff = image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) {
-            finalData = png
-        } else {
+        let isKept = source.raster != nil && ["png", "jpg", "jpeg", "gif", "tiff", "tif", "bmp"].contains(ext)
+        let safeExt = isKept ? ext : "png"
+        guard let finalData = isKept ? source.data : source.pngData() else {
             return createNormalParagraph(text: "[\(alt.isEmpty ? path : alt)]")
         }
 
@@ -1103,8 +1104,10 @@ class ExportManager {
         imageRelationships.append((id: rId, fileName: imgFileName, data: finalData, ext: safeExt))
 
         // Calculate dimensions in EMU (1 inch = 914400 EMU, 96 DPI assumed)
-        let pixelWidth = image.representations.first?.pixelsWide ?? Int(image.size.width)
-        let pixelHeight = image.representations.first?.pixelsHigh ?? Int(image.size.height)
+        // A vector image states no pixels.
+        let rep = image.representations.first
+        let pixelWidth = rep.flatMap { $0.pixelsWide > 0 ? $0.pixelsWide : nil } ?? Int(min(image.size.width, 100_000))
+        let pixelHeight = rep.flatMap { $0.pixelsHigh > 0 ? $0.pixelsHigh : nil } ?? Int(min(image.size.height, 100_000))
 
         // Max width = page width - margins = 6.5 inches = 5943600 EMU
         let maxWidthEMU: Int = 5943600
@@ -1274,9 +1277,10 @@ class ExportManager {
             .replacingOccurrences(of: "'", with: "&apos;", options: .literal)
     }
 
-    private nonisolated func createZipArchive(sourceURL: URL, destinationURL: URL) throws {
+    private nonisolated func createZipArchive(sourceURL: URL, destination: FileDestination) throws {
         // Create ZIP in temp directory first (sandbox-safe), then move it
         let tempZip = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: tempZip) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
@@ -1308,13 +1312,7 @@ class ExportManager {
             throw NSError(domain: "ExportManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create ZIP archive"])
         }
 
-        // Remove existing file if it exists
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
-
-        // Move the ZIP to the final destination (respects sandbox permissions)
-        try FileManager.default.moveItem(at: tempZip, to: destinationURL)
+        try destination.replace { try FileManager.default.moveItem(at: tempZip, to: $0) }
     }
 
 }

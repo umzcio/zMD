@@ -75,6 +75,25 @@
 		51AA00000000000000000071 /* OutlookMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000070 /* OutlookMessage.swift */; };
 		51AA00000000000000000072 /* OutlookMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000070 /* OutlookMessage.swift */; };
 		51AA00000000000000000073 /* OutlookMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000070 /* OutlookMessage.swift */; };
+		51AA00000000000000000081 /* InputLimitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000080 /* InputLimitTests.swift */; };
+		51AA00000000000000000085 /* TestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000084 /* TestSupport.swift */; };
+		51AA00000000000000000089 /* BoundedFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000088 /* BoundedFetcher.swift */; };
+		51AA0000000000000000008D /* ReleaseInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA0000000000000000008C /* ReleaseInfo.swift */; };
+		51AA00000000000000000091 /* RegularFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000090 /* RegularFile.swift */; };
+		51AA00000000000000000092 /* RegularFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000090 /* RegularFile.swift */; };
+		51AA00000000000000000093 /* RegularFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000090 /* RegularFile.swift */; };
+		51AA00000000000000000099 /* FileDestinationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000098 /* FileDestinationTests.swift */; };
+		51AA00000000000000000095 /* FileDestination.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA00000000000000000094 /* FileDestination.swift */; };
+		51AA0000000000000000009D /* ImageLimitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA0000000000000000009C /* ImageLimitTests.swift */; };
+		51AA000000000000000000A1 /* ImageLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000A0 /* ImageLimits.swift */; };
+		51AA000000000000000000A2 /* ImageLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000A0 /* ImageLimits.swift */; };
+		51AA000000000000000000A3 /* ImageLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000A0 /* ImageLimits.swift */; };
+		51AA000000000000000000A5 /* DocumentImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000A4 /* DocumentImage.swift */; };
+		51AA000000000000000000A9 /* PreviewResources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000A8 /* PreviewResources.swift */; };
+		51AA000000000000000000AD /* PreviewLoadingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000AC /* PreviewLoadingTests.swift */; };
+		51AA000000000000000000B1 /* ImageQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B0 /* ImageQueue.swift */; };
+		51AA000000000000000000B5 /* UpdateInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B4 /* UpdateInstaller.swift */; };
+		51AA000000000000000000B9 /* UpdateInstallerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51AA000000000000000000B8 /* UpdateInstallerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -173,6 +192,21 @@
 		51AA00000000000000000060 /* EmailMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailMessage.swift; sourceTree = "<group>"; };
 		51AA00000000000000000064 /* EmailMessageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailMessageTests.swift; sourceTree = "<group>"; };
 		51AA00000000000000000070 /* OutlookMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlookMessage.swift; sourceTree = "<group>"; };
+		51AA00000000000000000080 /* InputLimitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputLimitTests.swift; sourceTree = "<group>"; };
+		51AA00000000000000000084 /* TestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSupport.swift; sourceTree = "<group>"; };
+		51AA00000000000000000088 /* BoundedFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoundedFetcher.swift; sourceTree = "<group>"; };
+		51AA0000000000000000008C /* ReleaseInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseInfo.swift; sourceTree = "<group>"; };
+		51AA00000000000000000090 /* RegularFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RegularFile.swift; sourceTree = "<group>"; };
+		51AA00000000000000000098 /* FileDestinationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileDestinationTests.swift; sourceTree = "<group>"; };
+		51AA00000000000000000094 /* FileDestination.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileDestination.swift; sourceTree = "<group>"; };
+		51AA0000000000000000009C /* ImageLimitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageLimitTests.swift; sourceTree = "<group>"; };
+		51AA000000000000000000A0 /* ImageLimits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageLimits.swift; sourceTree = "<group>"; };
+		51AA000000000000000000A4 /* DocumentImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentImage.swift; sourceTree = "<group>"; };
+		51AA000000000000000000A8 /* PreviewResources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewResources.swift; sourceTree = "<group>"; };
+		51AA000000000000000000AC /* PreviewLoadingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewLoadingTests.swift; sourceTree = "<group>"; };
+		51AA000000000000000000B0 /* ImageQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageQueue.swift; sourceTree = "<group>"; };
+		51AA000000000000000000B4 /* UpdateInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstaller.swift; sourceTree = "<group>"; };
+		51AA000000000000000000B8 /* UpdateInstallerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateInstallerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -266,6 +300,15 @@
 				D58E49A190E3788C8930965D /* LineNumberGutter.swift */,
 				6E98BC2A82B061C62DF83B82 /* MarkdownToolbarView.swift */,
 				3DE9957878B9A42255F3208D /* MinimapView.swift */,
+				51AA00000000000000000088 /* BoundedFetcher.swift */,
+				51AA0000000000000000008C /* ReleaseInfo.swift */,
+				51AA00000000000000000090 /* RegularFile.swift */,
+				51AA00000000000000000094 /* FileDestination.swift */,
+				51AA000000000000000000A0 /* ImageLimits.swift */,
+				51AA000000000000000000A4 /* DocumentImage.swift */,
+				51AA000000000000000000A8 /* PreviewResources.swift */,
+				51AA000000000000000000B0 /* ImageQueue.swift */,
+				51AA000000000000000000B4 /* UpdateInstaller.swift */,
 				7A1B2C3D4E5F60A1B2C3D4E5 /* AutocompleteView.swift */,);
 			path = zMD;
 			sourceTree = "<group>";
@@ -288,6 +331,12 @@ A1111111 /* zMD.app */,
 				C0A11E5E7E5A3C0000000002 /* ComponentSecurityTests.swift */,
 				51AA00000000000000000007 /* QuickLookHTMLTests.swift */,
 				51AA00000000000000000064 /* EmailMessageTests.swift */,
+				51AA00000000000000000080 /* InputLimitTests.swift */,
+				51AA00000000000000000084 /* TestSupport.swift */,
+				51AA00000000000000000098 /* FileDestinationTests.swift */,
+				51AA0000000000000000009C /* ImageLimitTests.swift */,
+				51AA000000000000000000AC /* PreviewLoadingTests.swift */,
+				51AA000000000000000000B8 /* UpdateInstallerTests.swift */,
 			);
 			path = zMDTests;
 			sourceTree = "<group>";
@@ -476,6 +525,15 @@ A1111111 /* zMD.app */,
 				4987A0138C65DEF40879D814 /* LineNumberGutter.swift in Sources */,
 				3297275B1BF8697ADFFD1F05 /* MarkdownToolbarView.swift in Sources */,
 				FAD1ED55FFD8ACC66802BC3E /* MinimapView.swift in Sources */,
+				51AA00000000000000000089 /* BoundedFetcher.swift in Sources */,
+				51AA0000000000000000008D /* ReleaseInfo.swift in Sources */,
+				51AA00000000000000000091 /* RegularFile.swift in Sources */,
+				51AA00000000000000000095 /* FileDestination.swift in Sources */,
+				51AA000000000000000000A1 /* ImageLimits.swift in Sources */,
+				51AA000000000000000000A5 /* DocumentImage.swift in Sources */,
+				51AA000000000000000000A9 /* PreviewResources.swift in Sources */,
+				51AA000000000000000000B1 /* ImageQueue.swift in Sources */,
+				51AA000000000000000000B5 /* UpdateInstaller.swift in Sources */,
 				8B2C3D4E5F6A71B2C3D4E5F6 /* AutocompleteView.swift in Sources */,);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -491,6 +549,14 @@ A1111111 /* zMD.app */,
 				51AA00000000000000000063 /* EmailMessage.swift in Sources */,
 				51AA00000000000000000073 /* OutlookMessage.swift in Sources */,
 				51AA00000000000000000065 /* EmailMessageTests.swift in Sources */,
+				51AA00000000000000000081 /* InputLimitTests.swift in Sources */,
+				51AA00000000000000000085 /* TestSupport.swift in Sources */,
+				51AA00000000000000000093 /* RegularFile.swift in Sources */,
+				51AA00000000000000000099 /* FileDestinationTests.swift in Sources */,
+				51AA0000000000000000009D /* ImageLimitTests.swift in Sources */,
+				51AA000000000000000000A3 /* ImageLimits.swift in Sources */,
+				51AA000000000000000000AD /* PreviewLoadingTests.swift in Sources */,
+				51AA000000000000000000B9 /* UpdateInstallerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -505,6 +571,8 @@ A1111111 /* zMD.app */,
 				51AA00000000000000000013 /* MarkdownParser.swift in Sources */,
 				51AA00000000000000000014 /* InlineMarkdown.swift in Sources */,
 				51AA00000000000000000012 /* SharedConstants.swift in Sources */,
+				51AA00000000000000000092 /* RegularFile.swift in Sources */,
+				51AA000000000000000000A2 /* ImageLimits.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
